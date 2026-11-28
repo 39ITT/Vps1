@@ -47,6 +47,17 @@ jobs:
               st = json.load(f)
 
           xray_cfg = {
+              "policy": {
+                  "levels": {
+                      "0": {
+                          "handshake": 10,
+                          "connIdle": 300,
+                          "uplinkOnly": 5,
+                          "downlinkOnly": 5,
+                          "bufferSize": 512
+                      }
+                  }
+              },
               "inbounds": [
                   {
                       "port": 8080,
@@ -64,7 +75,7 @@ jobs:
                   {
                       "protocol": "freedom",
                       "settings": {"domainStrategy": "UseIPv4"},
-                      "streamSettings": {"sockopt": {"tcpNoDelay": True}}
+                      "streamSettings": {"sockopt": {"tcpNoDelay": True, "tcpKeepAliveInterval": 15}}
                   }
               ]
           }
@@ -76,7 +87,7 @@ jobs:
           EOF
 
           python3 /tmp/apply_cfg.py
-          nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > /tmp/cf.log 2>&1 &
+          nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --protocol http2 --no-autoupdate > /tmp/cf.log 2>&1 &
 
           for i in $(seq 1 30); do
             CF_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1)
@@ -120,6 +131,24 @@ jobs:
           START_TIME = time.time()
           LAST_ACTIVE = time.time()
           WARNED_EXPIRY = False
+
+          OODI_IPS = [
+              ("تطبيق بلي", "Oodi-Baly", "104.26.1.111"),
+              ("بوبجي ريد أودي", "Oodi-PUBG", "104.18.27.180"),
+              ("شامل أي تطبيق 1", "Oodi-All-1", "188.114.98.0"),
+              ("شامل أي تطبيق 2", "Oodi-All-2", "104.21.91.49")
+          ]
+
+          OODI_DOMAINS = [
+              ("ويز - Waze", "www.waze.com"),
+              ("بلي - Baly API", "adjust-api.food.baly.iq"),
+              ("سناب شات (حسابات)", "accounts.snapchat.com"),
+              ("سناب شات (رئيسي)", "www.snapchat.com"),
+              ("بوبجي موبايل", "www.pubgmobile.com"),
+              ("تيليجرام ويب", "web.telegram.org"),
+              ("تويتر", "twitter.com"),
+              ("منصة X", "x.com")
+          ]
 
           def get_net_bytes():
               rx_total, tx_total = 0, 0
@@ -216,16 +245,11 @@ jobs:
           def build_vless_links():
               st = get_state()
               u, d = st["uuid"], st["domain"]
-              ws_enc = urllib.parse.quote(st["ws_path"] + "?ed=2048", safe="")
-              ips = [
-                  ("Oodi-Stable-1", "104.26.1.111"),
-                  ("Oodi-Stable-2", "104.26.0.111"),
-                  ("Oodi-Stable-3", "104.26.2.111")
-              ]
-              lines = ["🔗 <b>روابط VLESS المستقرة لشريحة أودي:</b>\n"]
-              for name, ip in ips:
-                  link = f"vless://{u}@{ip}:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#{name}"
-                  lines.append(f"🔹 <b>{name}:</b>\n<code>{link}</code>\n")
+              ws_enc = urllib.parse.quote(st["ws_path"], safe="")
+              lines = ["🔗 <b>روابط VLESS الجاهزة بجميع عناوين IP أودي:</b>\n"]
+              for label, tag, ip in OODI_IPS:
+                  link = f"vless://{u}@{ip}:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#{tag}"
+                  lines.append(f"🔹 <b>{label} (<code>{ip}</code>):</b>\n<code>{link}</code>\n")
               return "\n".join(lines)
 
           def get_status_text():
@@ -256,7 +280,7 @@ jobs:
 
               return (
                   "📊 <b>لوحة المراقبة الحية للسيرفر:</b>\n\n"
-                  f"• <b>الخدمات:</b> Xray {'🟢' if xray_ok else '🔴'} | Tunnel {'🟢' if cf_ok else '🔴'}\n"
+                  f"• <b>الخدمات:</b> Xray {'🟢' if xray_ok else '🔴'} | Tunnel (HTTP/2) {'🟢' if cf_ok else '🔴'}\n"
                   f"• <b>الاتصالات النشطة:</b> {conns}\n"
                   f"• <b>السرعة اللحظية:</b> ⬇️ {dl_kbps:.1f} KB/s | ⬆️ {ul_kbps:.1f} KB/s\n"
                   f"• <b>إجمالي الاستهلاك:</b> <code>{format_size(total_used)}</code>\n"
@@ -270,23 +294,26 @@ jobs:
               return {
                   "inline_keyboard": [
                       [
-                          {"text": "🔗 روابط VLESS", "callback_data": "menu_vless"},
+                          {"text": "🔗 روابط VLESS (4 IPs)", "callback_data": "menu_vless"},
                           {"text": "📈 استهلاك البيانات", "callback_data": "data_usage"}
+                      ],
+                      [
+                          {"text": "🧪 فحص IPs أودي", "callback_data": "test_ips"},
+                          {"text": "🌐 فحص الدومينات (SNI)", "callback_data": "test_domains"}
                       ],
                       [
                           {"text": "📊 مراقبة حية", "callback_data": "status"},
                           {"text": "📸 كود QR للنسخ", "callback_data": "gen_qr"}
                       ],
                       [
-                          {"text": "🧪 فحص IPs أودي", "callback_data": "test_ips"},
-                          {"text": "⚡ سرعة السيرفر", "callback_data": "speedtest"}
-                      ],
-                      [
                           {"text": "⚙️ إدارة البروتوكول", "callback_data": "sub_proto"},
                           {"text": "⏱️ توفير الدقائق", "callback_data": "sub_timer"}
                       ],
                       [
-                          {"text": "🔁 تجديد الجلسة", "callback_data": "renew_session"},
+                          {"text": "⚡ سرعة السيرفر", "callback_data": "speedtest"},
+                          {"text": "🔁 تجديد الجلسة", "callback_data": "renew_session"}
+                      ],
+                      [
                           {"text": "🛑 إيقاف فوري", "callback_data": "shutdown"}
                       ]
                   ]
@@ -406,7 +433,7 @@ jobs:
 
           send_or_edit(
               ADMIN_ID,
-              "✅ <b>تم تشغيل السيرفر ولوحة التحكم بشكل مستقر!</b>\n\n" + build_vless_links()
+              "✅ <b>تم تشغيل السيرفر وتحديث قائمة IPs والدومينات!</b>\n\n" + build_vless_links()
           )
 
           offset = 0
@@ -468,10 +495,10 @@ jobs:
                       elif action == "gen_qr":
                           st = get_state()
                           u, d = st["uuid"], st["domain"]
-                          ws_enc = urllib.parse.quote(st["ws_path"] + "?ed=2048", safe="")
-                          main_link = f"vless://{u}@104.26.1.111:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#Oodi-Stable-1"
+                          ws_enc = urllib.parse.quote(st["ws_path"], safe="")
+                          main_link = f"vless://{u}@104.26.1.111:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#Oodi-Baly"
                           subprocess.run(["qrencode", "-o", "/tmp/qr.png", "-s", "8", main_link])
-                          tg_send_photo(ADMIN_ID, "/tmp/qr.png", "📸 <b>كود QR للرابط المستقر (Oodi-Stable-1)</b>")
+                          tg_send_photo(ADMIN_ID, "/tmp/qr.png", "📸 <b>كود QR للرابط الرئيسي (Oodi-Baly)</b>")
 
                       elif action == "rotate_uuid":
                           st = get_state()
@@ -492,7 +519,7 @@ jobs:
                           send_or_edit(ADMIN_ID, "⏳ <b>جاري تجديد النفق...</b>", msg_id, kb_proto())
                           subprocess.run(["pkill", "-x", "cloudflared"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                           open("/tmp/cf.log", "w").close()
-                          subprocess.Popen(["/usr/local/bin/cloudflared", "tunnel", "--url", "http://127.0.0.1:8080", "--no-autoupdate"], stdout=open("/tmp/cf.log", "a"), stderr=subprocess.STDOUT)
+                          subprocess.Popen(["/usr/local/bin/cloudflared", "tunnel", "--url", "http://127.0.0.1:8080", "--protocol", "http2", "--no-autoupdate"], stdout=open("/tmp/cf.log", "a"), stderr=subprocess.STDOUT)
                           new_domain = None
                           for _ in range(25):
                               time.sleep(1)
@@ -511,22 +538,50 @@ jobs:
                               send_or_edit(ADMIN_ID, "❌ فشل تجديد النفق.", msg_id, kb_proto())
 
                       elif action == "test_ips":
-                          send_or_edit(ADMIN_ID, "🧪 <b>جاري فحص عناوين نطاق 104.26.x.x...</b>", msg_id, kb_main())
-                          test_list = ["104.26.1.111", "104.26.0.111", "104.26.2.111", "104.26.3.111", "104.26.4.111"]
+                          send_or_edit(ADMIN_ID, "🧪 <b>جاري فحص الاتصال الفعلي بالنفق عبر عناوين IP أودي الأربعة...</b>", msg_id, kb_main())
                           d = get_state()["domain"]
                           ctx = ssl.create_default_context()
                           ctx.check_hostname = False
                           ctx.verify_mode = ssl.CERT_NONE
-                          results = ["🧪 <b>نتيجة فحص عناوين IP من السيرفر:</b>\n"]
-                          for ip in test_list:
+                          results = ["🧪 <b>نتيجة فحص عناوين IP أودي مع النفق:</b>\n"]
+                          for label, tag, ip in OODI_IPS:
                               t0 = time.time()
                               try:
                                   with socket.create_connection((ip, 443), timeout=4) as sock:
-                                      with ctx.wrap_socket(sock, server_hostname=d):
+                                      with ctx.wrap_socket(sock, server_hostname=d) as ssock:
+                                          ssock.settimeout(3)
+                                          ssock.sendall(f"GET / HTTP/1.1\r\nHost: {d}\r\nConnection: close\r\n\r\n".encode())
+                                          resp = ssock.recv(64)
                                           ms = int((time.time() - t0) * 1000)
-                                          results.append(f"🟢 <code>{ip}</code> — <b>{ms} ms</b>")
+                                          if resp.startswith(b"HTTP/"):
+                                              results.append(f"🟢 <b>{label}</b> (<code>{ip}</code>)\n   └ ⏱ <b>{ms} ms</b> — متصل بالنفق بنجاح")
+                                          else:
+                                              results.append(f"🟡 <b>{label}</b> (<code>{ip}</code>) — {ms} ms")
                               except Exception:
-                                  results.append(f"🔴 <code>{ip}</code> — <b>Timeout</b>")
+                                  results.append(f"🔴 <b>{label}</b> (<code>{ip}</code>) — <b>Timeout</b>")
+                          send_or_edit(ADMIN_ID, "\n".join(results), msg_id, kb_main())
+
+                      elif action == "test_domains":
+                          send_or_edit(ADMIN_ID, "🌐 <b>جاري فحص الدومينات الثمانية ونوع الـ CDN الخاص بها...</b>", msg_id, kb_main())
+                          ctx = ssl.create_default_context()
+                          ctx.check_hostname = False
+                          ctx.verify_mode = ssl.CERT_NONE
+                          results = ["🌐 <b>نتيجة فحص الدومينات (SNI / Host):</b>\n"]
+                          for label, dom in OODI_DOMAINS:
+                              t0 = time.time()
+                              try:
+                                  with socket.create_connection((dom, 443), timeout=4) as sock:
+                                      with ctx.wrap_socket(sock, server_hostname=dom) as ssock:
+                                          ssock.settimeout(3)
+                                          ssock.sendall(f"HEAD / HTTP/1.1\r\nHost: {dom}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n".encode())
+                                          resp = ssock.recv(1024).decode("latin1", errors="ignore").lower()
+                                          ms = int((time.time() - t0) * 1000)
+                                          is_cf = ("cf-ray" in resp) or ("cloudflare" in resp)
+                                          cdn_note = "Cloudflare ✅" if is_cf else "CDN خارجي"
+                                          results.append(f"🟢 <b>{label}</b> (<code>{dom}</code>)\n   └ ⏱ <b>{ms} ms</b> | {cdn_note}")
+                              except Exception:
+                                  results.append(f"🔴 <b>{label}</b> (<code>{dom}</code>) — <b>فشل الاتصال</b>")
+                          results.append("\n💡 <i>الدومينات المعلمة بـ Cloudflare ✅ تصلح كـ SNI في رابط Cloudflare Worker الخاص بك.</i>")
                           send_or_edit(ADMIN_ID, "\n".join(results), msg_id, kb_main())
 
                       elif action == "speedtest":
@@ -573,9 +628,8 @@ jobs:
               nohup /usr/local/bin/xray run -c /tmp/config.json >> /tmp/xray.log 2>&1 &
             fi
             if [ ! -f /tmp/restarting_cf ] && ! pgrep -x "cloudflared" > /dev/null; then
-              open_cf=1
               > /tmp/cf.log
-              nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate >> /tmp/cf.log 2>&1 &
+              nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --protocol http2 --no-autoupdate >> /tmp/cf.log 2>&1 &
               for i in $(seq 1 20); do
                 NEW_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1)
                 if [ -n "$NEW_URL" ]; then
