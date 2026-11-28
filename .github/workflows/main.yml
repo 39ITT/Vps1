@@ -1,11 +1,7 @@
-name: Oodi-VLESS-Pro-Panel
+name: Oodi-VLESS-Turbo
 
 on:
   workflow_dispatch:
-  # الجدول التلقائي معطّل افتراضياً لحماية رصيد الـ 2000 دقيقة في المستودع الخاص
-  # لتفعيل التشغيل التلقائي كل 6 ساعات احذف علامة # من السطرين التاليين:
-  # schedule:
-  #   - cron: '0 */6 * * *'
 
 permissions:
   contents: read
@@ -16,28 +12,28 @@ env:
   CHAT_ID: "1415636083"
 
 jobs:
-  run-vless-pro:
+  run-vless-turbo:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
-      - name: Optimize Network & Install Core Stack
+      - name: Optimize Kernel & Install Core Tools
         run: |
           echo "net.core.default_qdisc=fq" | sudo tee -a /etc/sysctl.conf
           echo "net.ipv4.tcp_congestion_control=bbr" | sudo tee -a /etc/sysctl.conf
+          echo "net.ipv4.tcp_fastopen=3" | sudo tee -a /etc/sysctl.conf
           sudo sysctl -p
           sudo apt-get update -y
-          sudo apt-get install -y unzip curl python3 nginx qrencode iproute2
+          sudo apt-get install -y unzip curl python3 qrencode iproute2
           curl -L -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
           sudo unzip -o xray.zip -d /usr/local/bin/
           sudo chmod +x /usr/local/bin/xray
           sudo curl -L -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           sudo chmod +x /usr/local/bin/cloudflared
-          mkdir -p /tmp/files
 
-      - name: Initialize Configs & Start Tunnel
+      - name: Start Direct Xray & HTTP2 Tunnel
         run: |
           UUID=$(cat /proc/sys/kernel/random/uuid)
-          python3 -c "import json; open('/tmp/state.json','w').write(json.dumps({'uuid':'$UUID','domain':'','ws_path':'/ws','tr_path':'/tr','idle_min':30,'max_min':350}))"
+          python3 -c "import json; open('/tmp/state.json','w').write(json.dumps({'uuid':'$UUID','domain':'','ws_path':'/ws','idle_min':30,'max_min':350}))"
 
           cat << 'EOF' > /tmp/apply_cfg.py
           import json, subprocess
@@ -48,68 +44,46 @@ jobs:
           xray_cfg = {
               "inbounds": [
                   {
-                      "port": 10001,
+                      "port": 8080,
                       "listen": "127.0.0.1",
                       "protocol": "vless",
                       "settings": {"clients": [{"id": st["uuid"]}], "decryption": "none"},
-                      "streamSettings": {"network": "ws", "wsSettings": {"path": st["ws_path"]}}
-                  },
-                  {
-                      "port": 10002,
-                      "listen": "127.0.0.1",
-                      "protocol": "trojan",
-                      "settings": {"clients": [{"password": st["uuid"]}]},
-                      "streamSettings": {"network": "ws", "wsSettings": {"path": st["tr_path"]}}
+                      "streamSettings": {
+                          "network": "ws",
+                          "wsSettings": {
+                              "path": st["ws_path"],
+                              "maxEarlyData": 2048,
+                              "earlyDataHeaderName": "Sec-WebSocket-Protocol"
+                          },
+                          "sockopt": {
+                              "tcpNoDelay": True,
+                              "tcpFastOpen": True
+                          }
+                      }
                   }
               ],
-              "outbounds": [{"protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}}]
+              "outbounds": [
+                  {
+                      "protocol": "freedom",
+                      "settings": {"domainStrategy": "UseIPv4"},
+                      "streamSettings": {
+                          "sockopt": {
+                              "tcpNoDelay": True,
+                              "tcpKeepAliveInterval": 15
+                          }
+                      }
+                  }
+              ]
           }
           with open("/tmp/config.json", "w") as f:
               json.dump(xray_cfg, f)
 
-          nginx_cfg = (
-              "server {\n"
-              "    listen 127.0.0.1:8080;\n"
-              "    server_name _;\n"
-              f"    location {st['ws_path']} {{\n"
-              "        if ($http_upgrade != \"websocket\") { return 404; }\n"
-              "        proxy_redirect off;\n"
-              "        proxy_pass http://127.0.0.1:10001;\n"
-              "        proxy_http_version 1.1;\n"
-              "        proxy_set_header Upgrade $http_upgrade;\n"
-              "        proxy_set_header Connection \"upgrade\";\n"
-              "        proxy_set_header Host $host;\n"
-              "    }\n"
-              f"    location {st['tr_path']} {{\n"
-              "        if ($http_upgrade != \"websocket\") { return 404; }\n"
-              "        proxy_redirect off;\n"
-              "        proxy_pass http://127.0.0.1:10002;\n"
-              "        proxy_http_version 1.1;\n"
-              "        proxy_set_header Upgrade $http_upgrade;\n"
-              "        proxy_set_header Connection \"upgrade\";\n"
-              "        proxy_set_header Host $host;\n"
-              "    }\n"
-              "    location /files/ {\n"
-              "        alias /tmp/files/;\n"
-              "        autoindex on;\n"
-              "    }\n"
-              "    location / {\n"
-              "        return 200 \"OK\";\n"
-              "    }\n"
-              "}\n"
-          )
-          with open("/tmp/nginx_vless.conf", "w") as f:
-              f.write(nginx_cfg)
-
-          subprocess.run(["sudo", "cp", "/tmp/nginx_vless.conf", "/etc/nginx/sites-available/default"], check=True)
-          subprocess.run(["sudo", "nginx", "-t"], check=True)
-          subprocess.run(["sudo", "systemctl", "restart", "nginx"], check=True)
           subprocess.run(["pkill", "-x", "xray"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
           subprocess.Popen(["/usr/local/bin/xray", "run", "-c", "/tmp/config.json"], stdout=open("/tmp/xray.log", "a"), stderr=subprocess.STDOUT)
           EOF
 
           python3 /tmp/apply_cfg.py
-          nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > /tmp/cf.log 2>&1 &
+          nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --protocol http2 --no-autoupdate > /tmp/cf.log 2>&1 &
 
           for i in $(seq 1 30); do
             CF_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1)
@@ -128,7 +102,7 @@ jobs:
           CF_DOMAIN=${CF_URL#https://}
           python3 -c "import json; st=json.load(open('/tmp/state.json')); st['domain']='$CF_DOMAIN'; json.dump(st, open('/tmp/state.json','w'))"
 
-      - name: Launch Pro Telegram Control Panel
+      - name: Launch Telegram Control Panel
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -186,8 +160,7 @@ jobs:
               try:
                   with urllib.request.urlopen(req, timeout=35) as resp:
                       return json.loads(resp.read().decode("utf-8"))
-              except Exception as e:
-                  print(f"TG Error ({method}): {e}", flush=True)
+              except Exception:
                   return None
 
           def tg_send_photo(chat_id, photo_path, caption=""):
@@ -210,8 +183,7 @@ jobs:
               try:
                   with urllib.request.urlopen(req, timeout=30) as resp:
                       return json.loads(resp.read().decode("utf-8"))
-              except Exception as e:
-                  print(f"Photo Error: {e}", flush=True)
+              except Exception:
                   return None
 
           def get_state():
@@ -252,8 +224,7 @@ jobs:
                   f"• <b>السرعة اللحظية:</b> ⬇️ {dl_kbps:.1f} KB/s | ⬆️ {ul_kbps:.1f} KB/s\n"
                   f"• <b>متوسط الاستهلاك:</b> <code>{avg_mb_hr:.1f} MB/ساعة</code>\n"
                   f"• <b>مدة التشغيل:</b> {elapsed_min} دقيقة\n"
-                  f"• <b>آخر تحديث:</b> <code>{now_str}</code>\n\n"
-                  "💡 <i>اضغط على زر «استهلاك البيانات» مرة أخرى لتحديث الأرقام.</i>"
+                  f"• <b>آخر تحديث:</b> <code>{now_str}</code>"
               )
 
           def build_vless_links():
@@ -261,32 +232,20 @@ jobs:
               u, d = st["uuid"], st["domain"]
               ws_enc = urllib.parse.quote(st["ws_path"] + "?ed=2048", safe="")
               ips = [
-                  ("Oodi-Main-1", "104.26.1.111"),
-                  ("Oodi-Backup-2", "104.16.0.116"),
-                  ("Oodi-Backup-3", "162.159.0.109")
+                  ("Oodi-Turbo-1", "104.26.1.111"),
+                  ("Oodi-Turbo-2", "104.26.0.111"),
+                  ("Oodi-Turbo-3", "104.26.2.111")
               ]
-              lines = ["🔗 <b>روابط VLESS الجاهزة لشريحة أودي (اضغط للنسخ):</b>\n"]
+              lines = ["🚀 <b>روابط VLESS المباشرة السريعة (HTTP/2 + Direct):</b>\n"]
               for name, ip in ips:
                   link = f"vless://{u}@{ip}:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#{name}"
                   lines.append(f"🔹 <b>{name}:</b>\n<code>{link}</code>\n")
               return "\n".join(lines)
 
-          def build_trojan_link():
-              st = get_state()
-              u, d = st["uuid"], st["domain"]
-              tr_enc = urllib.parse.quote(st["tr_path"] + "?ed=2048", safe="")
-              link = f"trojan://{u}@104.26.1.111:443?security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={tr_enc}#Oodi-Trojan"
-              return (
-                  "🛡️ <b>رابط Trojan الاحتياطي (ممتاز عند ضعف VLESS):</b>\n\n"
-                  f"<code>{link}</code>\n\n"
-                  f"• <b>المسار النشط:</b> <code>{st['tr_path']}</code>"
-              )
-
           def get_status_text():
               st = get_state()
               xray_ok = subprocess.run(["pgrep", "-x", "xray"], stdout=subprocess.DEVNULL).returncode == 0
               cf_ok = subprocess.run(["pgrep", "-x", "cloudflared"], stdout=subprocess.DEVNULL).returncode == 0
-              ng_ok = subprocess.run(["pgrep", "-x", "nginx"], stdout=subprocess.DEVNULL).returncode == 0
 
               elapsed = int((time.time() - START_TIME) / 60)
               remaining = max(0, st["max_min"] - elapsed)
@@ -300,7 +259,7 @@ jobs:
               total_used = max(0, (rx2 - BASE_RX) + (tx2 - BASE_TX))
 
               conns = subprocess.run(
-                  "ss -tn state established '( sport = :10001 or sport = :10002 )' | tail -n +2 | wc -l",
+                  "ss -tn state established '( sport = :8080 )' | tail -n +2 | wc -l",
                   shell=True, capture_output=True, text=True
               ).stdout.strip()
 
@@ -311,13 +270,13 @@ jobs:
 
               return (
                   "📊 <b>لوحة المراقبة الحية للسيرفر:</b>\n\n"
-                  f"• <b>الخدمات:</b> Xray {'🟢' if xray_ok else '🔴'} | Nginx {'🟢' if ng_ok else '🔴'} | Tunnel {'🟢' if cf_ok else '🔴'}\n"
-                  f"• <b>الاتصالات النشطة حالياً:</b> {conns}\n"
+                  f"• <b>الخدمات:</b> Xray {'🟢' if xray_ok else '🔴'} | Tunnel (HTTP/2) {'🟢' if cf_ok else '🔴'}\n"
+                  f"• <b>الاتصالات النشطة:</b> {conns}\n"
                   f"• <b>السرعة اللحظية:</b> ⬇️ {dl_kbps:.1f} KB/s | ⬆️ {ul_kbps:.1f} KB/s\n"
                   f"• <b>إجمالي الاستهلاك:</b> <code>{format_size(total_used)}</code>\n"
                   f"• <b>الوقت:</b> مضى {elapsed} د | متبقي {remaining} د\n"
                   f"• <b>حماية الدقائق:</b> خمول {idle_for} د (إيقاف تلقائي عند {st['idle_min']} د)\n"
-                  f"• <b>الموارد:</b> RAM {mem_total - mem_avail}/{mem_total}MB | CPU Load {load1:.2f}\n"
+                  f"• <b>الموارد:</b> RAM {mem_total - mem_avail}/{mem_total}MB | CPU {load1:.2f}\n"
                   f"• <b>النطاق:</b> <code>{st['domain']}</code>"
               )
 
@@ -325,26 +284,23 @@ jobs:
               return {
                   "inline_keyboard": [
                       [
-                          {"text": "🔗 روابط VLESS", "callback_data": "menu_vless"},
-                          {"text": "🛡️ رابط Trojan", "callback_data": "menu_trojan"}
+                          {"text": "🔗 روابط VLESS السريعة", "callback_data": "menu_vless"},
+                          {"text": "📈 استهلاك البيانات", "callback_data": "data_usage"}
                       ],
                       [
-                          {"text": "📈 استهلاك البيانات", "callback_data": "data_usage"},
-                          {"text": "📊 مراقبة حية", "callback_data": "status"}
+                          {"text": "📊 مراقبة حية", "callback_data": "status"},
+                          {"text": "📸 كود QR للنسخ", "callback_data": "gen_qr"}
                       ],
                       [
-                          {"text": "📸 كود QR للنسخ", "callback_data": "gen_qr"},
-                          {"text": "🧪 فحص IPs أودي", "callback_data": "test_ips"}
+                          {"text": "🧪 فحص IPs أودي", "callback_data": "test_ips"},
+                          {"text": "⚡ سرعة السيرفر", "callback_data": "speedtest"}
                       ],
                       [
-                          {"text": "⚙️ إدارة البروتوكولات", "callback_data": "sub_proto"},
-                          {"text": "⏱️ توفير الدقائق والمؤقت", "callback_data": "sub_timer"}
+                          {"text": "⚙️ إدارة البروتوكول", "callback_data": "sub_proto"},
+                          {"text": "⏱️ توفير الدقائق", "callback_data": "sub_timer"}
                       ],
                       [
-                          {"text": "⚡ سرعة السيرفر", "callback_data": "speedtest"},
-                          {"text": "🔁 تجديد الجلسة", "callback_data": "renew_session"}
-                      ],
-                      [
+                          {"text": "🔁 تجديد الجلسة", "callback_data": "renew_session"},
                           {"text": "🛑 إيقاف فوري", "callback_data": "shutdown"}
                       ]
                   ]
@@ -353,9 +309,9 @@ jobs:
           def kb_proto():
               return {
                   "inline_keyboard": [
-                      [{"text": "🔄 تغيير UUID / كلمة المرور", "callback_data": "rotate_uuid"}],
-                      [{"text": "🔀 تبديل المسارات (/ws & /tr) عشوائياً", "callback_data": "rotate_path"}],
-                      [{"text": "🌐 تجديد نفق Cloudflare (نطاق جديد)", "callback_data": "restart_tunnel"}],
+                      [{"text": "🔄 تغيير UUID", "callback_data": "rotate_uuid"}],
+                      [{"text": "🔀 تبديل المسار (/ws) عشوائياً", "callback_data": "rotate_path"}],
+                      [{"text": "🌐 تجديد نفق Cloudflare", "callback_data": "restart_tunnel"}],
                       [{"text": "🔙 القائمة الرئيسية", "callback_data": "home"}]
                   ]
               }
@@ -454,7 +410,7 @@ jobs:
                   if st["idle_min"] > 0 and idle_min >= st["idle_min"]:
                       tg_req("sendMessage", {
                           "chat_id": ADMIN_ID,
-                          "text": f"💤 <b>إيقاف تلقائي (حماية الدقائق):</b>\nلم يُسجّل أي استخدام للسيرفر لمدة {st['idle_min']} دقيقة، تم الإغلاق لتوفير رصيدك الشهري.",
+                          "text": f"💤 <b>إيقاف تلقائي:</b> لم يُسجّل استخدام لمدة {st['idle_min']} دقيقة، تم الإغلاق لتوفير دقائقك.",
                           "parse_mode": "HTML"
                       })
                       open("/tmp/stop_vps", "w").close()
@@ -464,10 +420,7 @@ jobs:
 
           send_or_edit(
               ADMIN_ID,
-              "🚀 <b>تم تشغيل السيرفر الاحترافي بنجاح!</b>\n"
-              "💡 <i>حماية الدقائق مفعّلة: سيُغلق السيرفر تلقائياً بعد 30 دقيقة من عدم الاستخدام.</i>\n"
-              "📥 <i>لتحميل أي ملف كبير على السيرفر أرسل:</i> <code>/dl الرابط</code>\n\n"
-              + build_vless_links()
+              "⚡ <b>تم تشغيل السيرفر المباشر السريع (بدون وسيط Nginx + HTTP/2)!</b>\n\n" + build_vless_links()
           )
 
           offset = 0
@@ -485,32 +438,8 @@ jobs:
                       if msg["chat"]["id"] != ADMIN_ID:
                           continue
                       txt = msg.get("text", "").strip()
-
                       if txt.startswith("/start") or txt.startswith("/panel"):
-                          send_or_edit(ADMIN_ID, "🎛 <b>لوحة التحكم الرئيسية لسيرفر أودي:</b>\nاختر القسم أو الأداة المطلوبة:")
-
-                      elif txt.startswith("/dl "):
-                          dl_url = txt[4:].strip()
-                          if dl_url.startswith("http"):
-                              fname = os.path.basename(urllib.parse.urlparse(dl_url).path) or f"file_{int(time.time())}.bin"
-                              out_path = f"/tmp/files/{fname}"
-                              tg_req("sendMessage", {"chat_id": ADMIN_ID, "text": f"⏳ جاري تحميل <code>{fname}</code> على السيرفر...", "parse_mode": "HTML"})
-                              def dl_worker(u, p, fn):
-                                  subprocess.run(["curl", "-L", "-s", "-o", p, u])
-                                  if os.path.exists(p):
-                                      sz_mb = os.path.getsize(p) / (1024 * 1024)
-                                      d = get_state()["domain"]
-                                      tg_req("sendMessage", {
-                                          "chat_id": ADMIN_ID,
-                                          "text": (
-                                              f"✅ <b>اكتمل التحميل على السيرفر!</b>\n"
-                                              f"• <b>الملف:</b> <code>{fn}</code> ({sz_mb:.1f} MB)\n"
-                                              f"• <b>رابط التحميل المباشر (شغّل VLESS أولاً):</b>\n"
-                                              f"<code>https://{d}/files/{fn}</code>"
-                                          ),
-                                          "parse_mode": "HTML"
-                                      })
-                              threading.Thread(target=dl_worker, args=(dl_url, out_path, fname), daemon=True).start()
+                          send_or_edit(ADMIN_ID, "🎛 <b>لوحة التحكم السريعة:</b>")
 
                   elif "callback_query" in item:
                       cb = item["callback_query"]
@@ -524,65 +453,60 @@ jobs:
                       if action == "noop":
                           continue
                       elif action == "home":
-                          send_or_edit(ADMIN_ID, "🎛 <b>لوحة التحكم الرئيسية لسيرفر أودي:</b>", msg_id, kb_main())
+                          send_or_edit(ADMIN_ID, "🎛 <b>لوحة التحكم السريعة:</b>", msg_id, kb_main())
                       elif action == "menu_vless":
                           send_or_edit(ADMIN_ID, build_vless_links(), msg_id, kb_main())
-                      elif action == "menu_trojan":
-                          send_or_edit(ADMIN_ID, build_trojan_link(), msg_id, kb_main())
                       elif action == "data_usage":
                           send_or_edit(ADMIN_ID, get_usage_text(), msg_id, kb_main())
                       elif action == "status":
                           send_or_edit(ADMIN_ID, get_status_text(), msg_id, kb_main())
                       elif action == "sub_proto":
-                          send_or_edit(ADMIN_ID, "⚙️ <b>إدارة البروتوكولات والتمويه:</b>\nيمكنك تدوير المعرفات أو المسارات لتجنب الحظر:", msg_id, kb_proto())
+                          send_or_edit(ADMIN_ID, "⚙️ <b>إدارة البروتوكول والتمويه:</b>", msg_id, kb_proto())
                       elif action == "sub_timer":
-                          send_or_edit(ADMIN_ID, "⏱️ <b>إعدادات توفير دقائق المستودع الخاص:</b>\nحدد مدة الخمول للإغلاق التلقائي أو الحد الأقصى للجلسة:", msg_id, kb_timer())
+                          send_or_edit(ADMIN_ID, "⏱️ <b>إعدادات توفير الدقائق:</b>", msg_id, kb_timer())
 
                       elif action.startswith("idle_"):
                           val = int(action.split("_")[1])
                           st = get_state()
                           st["idle_min"] = val
                           save_state(st)
-                          send_or_edit(ADMIN_ID, f"✅ تم ضبط الإيقاف التلقائي عند الخمول على: <b>{val} دقيقة</b>", msg_id, kb_timer())
+                          send_or_edit(ADMIN_ID, f"✅ تم ضبط إيقاف الخمول على: <b>{val} دقيقة</b>", msg_id, kb_timer())
 
                       elif action.startswith("max_"):
                           val = int(action.split("_")[1])
                           st = get_state()
                           st["max_min"] = val
                           save_state(st)
-                          send_or_edit(ADMIN_ID, f"✅ تم ضبط الحد الأقصى للجلسة على: <b>{val} دقيقة</b>", msg_id, kb_timer())
+                          send_or_edit(ADMIN_ID, f"✅ تم ضبط مدة الجلسة على: <b>{val} دقيقة</b>", msg_id, kb_timer())
 
                       elif action == "gen_qr":
                           st = get_state()
                           u, d = st["uuid"], st["domain"]
                           ws_enc = urllib.parse.quote(st["ws_path"] + "?ed=2048", safe="")
-                          main_link = f"vless://{u}@104.26.1.111:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#Oodi-Main-1"
+                          main_link = f"vless://{u}@104.26.1.111:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#Oodi-Turbo-1"
                           subprocess.run(["qrencode", "-o", "/tmp/qr.png", "-s", "8", main_link])
-                          tg_send_photo(ADMIN_ID, "/tmp/qr.png", "📸 <b>كود QR لرابط أودي الرئيسي (Oodi-Main-1)</b>\nامسحه مباشرة من تطبيق v2rayNG أو NekoBox.")
+                          tg_send_photo(ADMIN_ID, "/tmp/qr.png", "📸 <b>كود QR للرابط السريع (Oodi-Turbo-1)</b>")
 
                       elif action == "rotate_uuid":
                           st = get_state()
                           st["uuid"] = str(uuid.uuid4())
                           save_state(st)
                           subprocess.run(["python3", "/tmp/apply_cfg.py"])
-                          send_or_edit(ADMIN_ID, "✅ <b>تم توليد UUID جديد وتحديث VLESS و Trojan!</b>\n\n" + build_vless_links(), msg_id, kb_main())
+                          send_or_edit(ADMIN_ID, "✅ <b>تم تحديث UUID بنجاح!</b>\n\n" + build_vless_links(), msg_id, kb_main())
 
                       elif action == "rotate_path":
                           st = get_state()
-                          r1 = uuid.uuid4().hex[:8]
-                          r2 = uuid.uuid4().hex[:8]
-                          st["ws_path"] = f"/{r1}"
-                          st["tr_path"] = f"/{r2}"
+                          st["ws_path"] = f"/{uuid.uuid4().hex[:8]}"
                           save_state(st)
                           subprocess.run(["python3", "/tmp/apply_cfg.py"])
-                          send_or_edit(ADMIN_ID, f"✅ <b>تم تغيير المسارات عشوائياً!</b>\n• مسار VLESS: <code>{st['ws_path']}</code>\n• مسار Trojan: <code>{st['tr_path']}</code>\n\n" + build_vless_links(), msg_id, kb_main())
+                          send_or_edit(ADMIN_ID, f"✅ <b>تم تغيير المسار إلى:</b> <code>{st['ws_path']}</code>\n\n" + build_vless_links(), msg_id, kb_main())
 
                       elif action == "restart_tunnel":
                           open("/tmp/restarting_cf", "w").close()
-                          send_or_edit(ADMIN_ID, "⏳ <b>جاري تجديد نفق Cloudflare واستخراج نطاق جديد...</b>", msg_id, kb_proto())
+                          send_or_edit(ADMIN_ID, "⏳ <b>جاري تجديد النفق...</b>", msg_id, kb_proto())
                           subprocess.run(["pkill", "-x", "cloudflared"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                           open("/tmp/cf.log", "w").close()
-                          subprocess.Popen(["/usr/local/bin/cloudflared", "tunnel", "--url", "http://127.0.0.1:8080", "--no-autoupdate"], stdout=open("/tmp/cf.log", "a"), stderr=subprocess.STDOUT)
+                          subprocess.Popen(["/usr/local/bin/cloudflared", "tunnel", "--url", "http://127.0.0.1:8080", "--protocol", "http2", "--no-autoupdate"], stdout=open("/tmp/cf.log", "a"), stderr=subprocess.STDOUT)
                           new_domain = None
                           for _ in range(25):
                               time.sleep(1)
@@ -598,11 +522,11 @@ jobs:
                               save_state(st)
                               send_or_edit(ADMIN_ID, "✅ <b>تم تجديد النفق بنجاح!</b>\n\n" + build_vless_links(), msg_id, kb_main())
                           else:
-                              send_or_edit(ADMIN_ID, "❌ فشل تجديد النفق، حاول مرة أخرى.", msg_id, kb_proto())
+                              send_or_edit(ADMIN_ID, "❌ فشل تجديد النفق.", msg_id, kb_proto())
 
                       elif action == "test_ips":
-                          send_or_edit(ADMIN_ID, "🧪 <b>جاري فحص استجابة TLS لعناوين Cloudflare الخاصة بأودي...</b>", msg_id, kb_main())
-                          test_list = ["104.26.1.111", "104.16.0.116", "162.159.0.109", "104.21.48.84", "172.67.182.196"]
+                          send_or_edit(ADMIN_ID, "🧪 <b>جاري فحص عناوين نطاق 104.26.x.x...</b>", msg_id, kb_main())
+                          test_list = ["104.26.1.111", "104.26.0.111", "104.26.2.111", "104.26.3.111", "104.26.4.111"]
                           d = get_state()["domain"]
                           ctx = ssl.create_default_context()
                           ctx.check_hostname = False
@@ -620,36 +544,36 @@ jobs:
                           send_or_edit(ADMIN_ID, "\n".join(results), msg_id, kb_main())
 
                       elif action == "speedtest":
-                          send_or_edit(ADMIN_ID, "⚡ <b>جاري قياس سرعة السيرفر الفعلية...</b>", msg_id, kb_main())
+                          send_or_edit(ADMIN_ID, "⚡ <b>جاري قياس سرعة السيرفر...</b>", msg_id, kb_main())
                           res = subprocess.run(
                               ["curl", "-o", "/dev/null", "-s", "-w", "%{speed_download}", "https://speed.cloudflare.com/__down?bytes=30000000"],
                               capture_output=True, text=True
                           )
                           try:
                               mbps = (float(res.stdout.strip()) * 8) / 1_000_000
-                              send_or_edit(ADMIN_ID, f"🚀 <b>سرعة التحميل الفعلية للسيرفر:</b> <code>{mbps:.1f} Mbps</code>", msg_id, kb_main())
+                              send_or_edit(ADMIN_ID, f"🚀 <b>سرعة السيرفر الفعلية:</b> <code>{mbps:.1f} Mbps</code>", msg_id, kb_main())
                           except Exception:
-                              send_or_edit(ADMIN_ID, "⚠️ تعذر قياس السرعة حالياً.", msg_id, kb_main())
+                              send_or_edit(ADMIN_ID, "⚠️ تعذر قياس السرعة.", msg_id, kb_main())
 
                       elif action == "renew_session":
-                          send_or_edit(ADMIN_ID, "🔁 <b>جاري طلب تشغيل سيرفر جديد عبر GitHub API...</b>", msg_id, kb_main())
+                          send_or_edit(ADMIN_ID, "🔁 <b>جاري تشغيل جلسة جديدة...</b>", msg_id, kb_main())
                           ok, info = trigger_github_renewal()
                           if ok:
                               tg_req("sendMessage", {
                                   "chat_id": ADMIN_ID,
-                                  "text": "✅ <b>تم إرسال أمر تشغيل السيرفر الجديد بنجاح!</b>\nسيصلك رابط السيرفر الجديد خلال 45 ثانية، وجاري إغلاق الجلسة الحالية لتوفير الدقائق.",
+                                  "text": "✅ <b>تم طلب السيرفر الجديد!</b> سيصلك الرابط خلال 40 ثانية.",
                                   "parse_mode": "HTML"
                               })
                               open("/tmp/stop_vps", "w").close()
                               os._exit(0)
                           else:
-                              send_or_edit(ADMIN_ID, f"❌ تعذر تشغيل جلسة جديدة: <code>{info}</code>", msg_id, kb_main())
+                              send_or_edit(ADMIN_ID, f"❌ خطأ: <code>{info}</code>", msg_id, kb_main())
 
                       elif action == "shutdown":
                           tg_req("editMessageText", {
                               "chat_id": ADMIN_ID,
                               "message_id": msg_id,
-                              "text": "🛑 <b>تم إيقاف السيرفر وإنهاء الجلسة بنجاح لحفظ دقائقك.</b>",
+                              "text": "🛑 <b>تم إيقاف السيرفر وإنهاء الجلسة.</b>",
                               "parse_mode": "HTML"
                           })
                           open("/tmp/stop_vps", "w").close()
@@ -664,7 +588,7 @@ jobs:
               nohup /usr/local/bin/xray run -c /tmp/config.json >> /tmp/xray.log 2>&1 &
             fi
             if [ ! -f /tmp/restarting_cf ] && ! pgrep -x "cloudflared" > /dev/null; then
-              nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate >> /tmp/cf.log 2>&1 &
+              nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --protocol http2 --no-autoupdate >> /tmp/cf.log 2>&1 &
             fi
             if ! pgrep -f "/tmp/bot.py" > /dev/null; then
               nohup python3 -u /tmp/bot.py >> /tmp/bot.log 2>&1 &
