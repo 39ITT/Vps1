@@ -1,0 +1,56 @@
+name: VLESS-Cloudflared
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-vless:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Install Xray and Cloudflared
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y unzip curl
+          curl -L -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          sudo unzip -o xray.zip -d /usr/local/bin/
+          sudo chmod +x /usr/local/bin/xray
+          sudo curl -L -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          sudo chmod +x /usr/local/bin/cloudflared
+
+      - name: Start VLESS and Generate Links
+        run: |
+          UUID=$(cat /proc/sys/kernel/random/uuid)
+          python3 -c "import json; cfg={'inbounds':[{'port':8080,'listen':'127.0.0.1','protocol':'vless','settings':{'clients':[{'id':'$UUID'}],'decryption':'none'},'streamSettings':{'network':'ws','wsSettings':{'path':'/ws'}}}],'outbounds':[{'protocol':'freedom'}]}; open('/tmp/config.json','w').write(json.dumps(cfg))"
+          nohup /usr/local/bin/xray run -c /tmp/config.json > /tmp/xray.log 2>&1 &
+          nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > /tmp/cf.log 2>&1 &
+
+          for i in $(seq 1 30); do
+            CF_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1)
+            if [ -n "$CF_URL" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          if [ -z "$CF_URL" ]; then
+            echo "Failed to generate Cloudflare Tunnel URL:"
+            cat /tmp/cf.log
+            exit 1
+          fi
+
+          CF_DOMAIN=${CF_URL#https://}
+          echo "========================================================"
+          echo "1. الرابط العام (للشبكات العادية أو للربط في سلسلة NekoBox):"
+          echo "vless://${UUID}@${CF_DOMAIN}:443?encryption=none&security=tls&sni=${CF_DOMAIN}&fp=chrome&type=ws&host=${CF_DOMAIN}&path=%2Fws#GitHub-VLESS"
+          echo ""
+          echo "2. رابط ثغرة أودي المجاني مباشرة (بدون خصم رصيد):"
+          echo "vless://${UUID}@104.26.1.111:443?encryption=none&security=tls&sni=${CF_DOMAIN}&fp=chrome&type=ws&host=${CF_DOMAIN}&path=%2Fws#GitHub-Oodi-Free"
+          echo "========================================================"
+
+      - name: Keep Server Alive
+        run: |
+          while true; do
+            echo "[$(date)] VLESS & Cloudflared running..."
+            sleep 300
+          done
