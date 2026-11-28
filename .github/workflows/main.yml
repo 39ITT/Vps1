@@ -1,6 +1,7 @@
 name: VPS
 on:
   workflow_dispatch:
+
 jobs:
   secure-vps:
     runs-on: ubuntu-latest
@@ -10,17 +11,17 @@ jobs:
         run: |
           sudo apt update -y
           sudo apt install -y openssh-server
-          sudo systemctl enable ssh
-          sudo systemctl start ssh
+          sudo mkdir -p /etc/ssh/sshd_config.d
+          echo -e "PermitRootLogin yes\nPasswordAuthentication yes\nKbdInteractiveAuthentication yes\nUsePAM yes" | sudo tee /etc/ssh/sshd_config.d/01-custom.conf
           echo 'root:admin@123' | sudo chpasswd
-          echo "PermitRootLogin yes" | sudo tee -a /etc/ssh/sshd_config
-          sudo service ssh restart
+          sudo systemctl enable ssh
+          sudo systemctl restart ssh
           echo "✅ SSH User: root | Pass: admin@123"
 
       - name: Install Tailscale
         run: |
           curl -fsSL https://tailscale.com/install.sh | sh
-          sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=vps
+          sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=vps --ssh
           TSIP=$(tailscale ip -4 | head -n 1)
           echo "TAILSCALE_IP=$TSIP" >> $GITHUB_ENV
           echo "✅ Tailscale IP: $TSIP"
@@ -28,7 +29,7 @@ jobs:
       - name: Verify SSH Access
         run: |
           echo "Tailscale VPS ready!"
-          echo "IP: $env:TAILSCALE_IP"
+          echo "IP: $TAILSCALE_IP"
           echo "User: root"
           echo "Pass: admin@123"
 
@@ -38,3 +39,4 @@ jobs:
             echo "[$(date)] VPS running..."
             sleep 300
           done
+concurrency: 
