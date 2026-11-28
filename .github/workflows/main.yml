@@ -1,4 +1,4 @@
-name: Oodi-VLESS-Turbo
+name: Oodi-VLESS-Stable
 
 on:
   workflow_dispatch:
@@ -12,15 +12,14 @@ env:
   CHAT_ID: "1415636083"
 
 jobs:
-  run-vless-turbo:
+  run-vless-stable:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
-      - name: Optimize Kernel & Install Core Tools
+      - name: Install Tools & Optimize Network
         run: |
           echo "net.core.default_qdisc=fq" | sudo tee -a /etc/sysctl.conf
           echo "net.ipv4.tcp_congestion_control=bbr" | sudo tee -a /etc/sysctl.conf
-          echo "net.ipv4.tcp_fastopen=3" | sudo tee -a /etc/sysctl.conf
           sudo sysctl -p
           sudo apt-get update -y
           sudo apt-get install -y unzip curl python3 qrencode iproute2
@@ -30,8 +29,14 @@ jobs:
           sudo curl -L -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           sudo chmod +x /usr/local/bin/cloudflared
 
-      - name: Start Direct Xray & HTTP2 Tunnel
+      - name: Run VLESS, Tunnel & Control Panel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_REF: ${{ github.ref_name }}
+          GH_WF_REF: ${{ github.workflow_ref }}
         run: |
+          unset RUNNER_TRACKING_ID
           UUID=$(cat /proc/sys/kernel/random/uuid)
           python3 -c "import json; open('/tmp/state.json','w').write(json.dumps({'uuid':'$UUID','domain':'','ws_path':'/ws','idle_min':30,'max_min':350}))"
 
@@ -50,15 +55,8 @@ jobs:
                       "settings": {"clients": [{"id": st["uuid"]}], "decryption": "none"},
                       "streamSettings": {
                           "network": "ws",
-                          "wsSettings": {
-                              "path": st["ws_path"],
-                              "maxEarlyData": 2048,
-                              "earlyDataHeaderName": "Sec-WebSocket-Protocol"
-                          },
-                          "sockopt": {
-                              "tcpNoDelay": True,
-                              "tcpFastOpen": True
-                          }
+                          "wsSettings": {"path": st["ws_path"]},
+                          "sockopt": {"tcpNoDelay": True}
                       }
                   }
               ],
@@ -66,12 +64,7 @@ jobs:
                   {
                       "protocol": "freedom",
                       "settings": {"domainStrategy": "UseIPv4"},
-                      "streamSettings": {
-                          "sockopt": {
-                              "tcpNoDelay": True,
-                              "tcpKeepAliveInterval": 15
-                          }
-                      }
+                      "streamSettings": {"sockopt": {"tcpNoDelay": True}}
                   }
               ]
           }
@@ -83,7 +76,7 @@ jobs:
           EOF
 
           python3 /tmp/apply_cfg.py
-          nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --protocol http2 --no-autoupdate > /tmp/cf.log 2>&1 &
+          nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > /tmp/cf.log 2>&1 &
 
           for i in $(seq 1 30); do
             CF_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1)
@@ -102,13 +95,6 @@ jobs:
           CF_DOMAIN=${CF_URL#https://}
           python3 -c "import json; st=json.load(open('/tmp/state.json')); st['domain']='$CF_DOMAIN'; json.dump(st, open('/tmp/state.json','w'))"
 
-      - name: Launch Telegram Control Panel
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          GH_REF: ${{ github.ref_name }}
-          GH_WF_REF: ${{ github.workflow_ref }}
-        run: |
           cat << 'EOF' > /tmp/bot.py
           import os
           import re
@@ -232,11 +218,11 @@ jobs:
               u, d = st["uuid"], st["domain"]
               ws_enc = urllib.parse.quote(st["ws_path"] + "?ed=2048", safe="")
               ips = [
-                  ("Oodi-Turbo-1", "104.26.1.111"),
-                  ("Oodi-Turbo-2", "104.26.0.111"),
-                  ("Oodi-Turbo-3", "104.26.2.111")
+                  ("Oodi-Stable-1", "104.26.1.111"),
+                  ("Oodi-Stable-2", "104.26.0.111"),
+                  ("Oodi-Stable-3", "104.26.2.111")
               ]
-              lines = ["🚀 <b>روابط VLESS المباشرة السريعة (HTTP/2 + Direct):</b>\n"]
+              lines = ["🔗 <b>روابط VLESS المستقرة لشريحة أودي:</b>\n"]
               for name, ip in ips:
                   link = f"vless://{u}@{ip}:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#{name}"
                   lines.append(f"🔹 <b>{name}:</b>\n<code>{link}</code>\n")
@@ -270,7 +256,7 @@ jobs:
 
               return (
                   "📊 <b>لوحة المراقبة الحية للسيرفر:</b>\n\n"
-                  f"• <b>الخدمات:</b> Xray {'🟢' if xray_ok else '🔴'} | Tunnel (HTTP/2) {'🟢' if cf_ok else '🔴'}\n"
+                  f"• <b>الخدمات:</b> Xray {'🟢' if xray_ok else '🔴'} | Tunnel {'🟢' if cf_ok else '🔴'}\n"
                   f"• <b>الاتصالات النشطة:</b> {conns}\n"
                   f"• <b>السرعة اللحظية:</b> ⬇️ {dl_kbps:.1f} KB/s | ⬆️ {ul_kbps:.1f} KB/s\n"
                   f"• <b>إجمالي الاستهلاك:</b> <code>{format_size(total_used)}</code>\n"
@@ -284,7 +270,7 @@ jobs:
               return {
                   "inline_keyboard": [
                       [
-                          {"text": "🔗 روابط VLESS السريعة", "callback_data": "menu_vless"},
+                          {"text": "🔗 روابط VLESS", "callback_data": "menu_vless"},
                           {"text": "📈 استهلاك البيانات", "callback_data": "data_usage"}
                       ],
                       [
@@ -420,7 +406,7 @@ jobs:
 
           send_or_edit(
               ADMIN_ID,
-              "⚡ <b>تم تشغيل السيرفر المباشر السريع (بدون وسيط Nginx + HTTP/2)!</b>\n\n" + build_vless_links()
+              "✅ <b>تم تشغيل السيرفر ولوحة التحكم بشكل مستقر!</b>\n\n" + build_vless_links()
           )
 
           offset = 0
@@ -483,9 +469,9 @@ jobs:
                           st = get_state()
                           u, d = st["uuid"], st["domain"]
                           ws_enc = urllib.parse.quote(st["ws_path"] + "?ed=2048", safe="")
-                          main_link = f"vless://{u}@104.26.1.111:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#Oodi-Turbo-1"
+                          main_link = f"vless://{u}@104.26.1.111:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#Oodi-Stable-1"
                           subprocess.run(["qrencode", "-o", "/tmp/qr.png", "-s", "8", main_link])
-                          tg_send_photo(ADMIN_ID, "/tmp/qr.png", "📸 <b>كود QR للرابط السريع (Oodi-Turbo-1)</b>")
+                          tg_send_photo(ADMIN_ID, "/tmp/qr.png", "📸 <b>كود QR للرابط المستقر (Oodi-Stable-1)</b>")
 
                       elif action == "rotate_uuid":
                           st = get_state()
@@ -506,7 +492,7 @@ jobs:
                           send_or_edit(ADMIN_ID, "⏳ <b>جاري تجديد النفق...</b>", msg_id, kb_proto())
                           subprocess.run(["pkill", "-x", "cloudflared"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                           open("/tmp/cf.log", "w").close()
-                          subprocess.Popen(["/usr/local/bin/cloudflared", "tunnel", "--url", "http://127.0.0.1:8080", "--protocol", "http2", "--no-autoupdate"], stdout=open("/tmp/cf.log", "a"), stderr=subprocess.STDOUT)
+                          subprocess.Popen(["/usr/local/bin/cloudflared", "tunnel", "--url", "http://127.0.0.1:8080", "--no-autoupdate"], stdout=open("/tmp/cf.log", "a"), stderr=subprocess.STDOUT)
                           new_domain = None
                           for _ in range(25):
                               time.sleep(1)
@@ -579,19 +565,29 @@ jobs:
                           open("/tmp/stop_vps", "w").close()
                           os._exit(0)
           EOF
+
           nohup python3 -u /tmp/bot.py > /tmp/bot.log 2>&1 &
 
-      - name: Watchdog Supervisor
-        run: |
           while [ ! -f /tmp/stop_vps ]; do
             if ! pgrep -x "xray" > /dev/null; then
               nohup /usr/local/bin/xray run -c /tmp/config.json >> /tmp/xray.log 2>&1 &
             fi
             if [ ! -f /tmp/restarting_cf ] && ! pgrep -x "cloudflared" > /dev/null; then
-              nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --protocol http2 --no-autoupdate >> /tmp/cf.log 2>&1 &
+              open_cf=1
+              > /tmp/cf.log
+              nohup /usr/local/bin/cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate >> /tmp/cf.log 2>&1 &
+              for i in $(seq 1 20); do
+                NEW_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n 1)
+                if [ -n "$NEW_URL" ]; then
+                  NEW_DOM=${NEW_URL#https://}
+                  python3 -c "import json; st=json.load(open('/tmp/state.json')); st['domain']='$NEW_DOM'; json.dump(st, open('/tmp/state.json','w'))"
+                  break
+                fi
+                sleep 1
+              done
             fi
             if ! pgrep -f "/tmp/bot.py" > /dev/null; then
               nohup python3 -u /tmp/bot.py >> /tmp/bot.log 2>&1 &
             fi
-            sleep 20
+            sleep 15
           done
