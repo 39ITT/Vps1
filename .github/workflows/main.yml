@@ -161,6 +161,23 @@ jobs:
           LAST_ACTIVE = time.time()
           WARNED_EXPIRY = False
 
+          def get_net_bytes():
+              rx_total, tx_total = 0, 0
+              try:
+                  for iface in os.listdir("/sys/class/net"):
+                      if iface == "lo":
+                          continue
+                      rx_p = f"/sys/class/net/{iface}/statistics/rx_bytes"
+                      tx_p = f"/sys/class/net/{iface}/statistics/tx_bytes"
+                      if os.path.exists(rx_p) and os.path.exists(tx_p):
+                          rx_total += int(open(rx_p).read().strip())
+                          tx_total += int(open(tx_p).read().strip())
+              except Exception:
+                  pass
+              return rx_total, tx_total
+
+          BASE_RX, BASE_TX = get_net_bytes()
+
           def tg_req(method, payload=None):
               url = f"{API_URL}/{method}"
               data = json.dumps(payload).encode("utf-8") if payload else None
@@ -205,13 +222,39 @@ jobs:
               with open("/tmp/state.json", "w") as f:
                   json.dump(state, f)
 
-          def get_net_bytes():
-              try:
-                  rx = int(open("/sys/class/net/eth0/statistics/rx_bytes").read().strip())
-                  tx = int(open("/sys/class/net/eth0/statistics/tx_bytes").read().strip())
-                  return rx, tx
-              except Exception:
-                  return 0, 0
+          def format_size(b):
+              mb = b / (1024 ** 2)
+              gb = b / (1024 ** 3)
+              if gb >= 1.0:
+                  return f"{gb:.2f} GB ({mb:.0f} MB)"
+              return f"{mb:.1f} MB ({gb:.3f} GB)"
+
+          def get_usage_text():
+              rx1, tx1 = get_net_bytes()
+              time.sleep(1)
+              rx2, tx2 = get_net_bytes()
+              dl_kbps = (rx2 - rx1) / 1024
+              ul_kbps = (tx2 - tx1) / 1024
+
+              used_rx = max(0, rx2 - BASE_RX)
+              used_tx = max(0, tx2 - BASE_TX)
+              total_used = used_rx + used_tx
+
+              elapsed_min = max(1, int((time.time() - START_TIME) / 60))
+              avg_mb_hr = (total_used / (1024 ** 2)) / (elapsed_min / 60)
+              now_str = time.strftime("%H:%M:%S")
+
+              return (
+                  "📈 <b>تقرير استهلاك البيانات الفعلي:</b>\n\n"
+                  f"• <b>التحميل (Download):</b> <code>{format_size(used_rx)}</code>\n"
+                  f"• <b>الرفع (Upload):</b> <code>{format_size(used_tx)}</code>\n"
+                  f"• <b>الإجمالي الكلي:</b> <code>{format_size(total_used)}</code>\n\n"
+                  f"• <b>السرعة اللحظية:</b> ⬇️ {dl_kbps:.1f} KB/s | ⬆️ {ul_kbps:.1f} KB/s\n"
+                  f"• <b>متوسط الاستهلاك:</b> <code>{avg_mb_hr:.1f} MB/ساعة</code>\n"
+                  f"• <b>مدة التشغيل:</b> {elapsed_min} دقيقة\n"
+                  f"• <b>آخر تحديث:</b> <code>{now_str}</code>\n\n"
+                  "💡 <i>اضغط على زر «استهلاك البيانات» مرة أخرى لتحديث الأرقام.</i>"
+              )
 
           def build_vless_links():
               st = get_state()
@@ -254,6 +297,7 @@ jobs:
               rx2, tx2 = get_net_bytes()
               dl_kbps = (rx2 - rx1) / 1024
               ul_kbps = (tx2 - tx1) / 1024
+              total_used = max(0, (rx2 - BASE_RX) + (tx2 - BASE_TX))
 
               conns = subprocess.run(
                   "ss -tn state established '( sport = :10001 or sport = :10002 )' | tail -n +2 | wc -l",
@@ -270,7 +314,7 @@ jobs:
                   f"• <b>الخدمات:</b> Xray {'🟢' if xray_ok else '🔴'} | Nginx {'🟢' if ng_ok else '🔴'} | Tunnel {'🟢' if cf_ok else '🔴'}\n"
                   f"• <b>الاتصالات النشطة حالياً:</b> {conns}\n"
                   f"• <b>السرعة اللحظية:</b> ⬇️ {dl_kbps:.1f} KB/s | ⬆️ {ul_kbps:.1f} KB/s\n"
-                  f"• <b>إجمالي البيانات:</b> ⬇️ {rx2/(1024**3):.2f} GB | ⬆️ {tx2/(1024**3):.2f} GB\n"
+                  f"• <b>إجمالي الاستهلاك:</b> <code>{format_size(total_used)}</code>\n"
                   f"• <b>الوقت:</b> مضى {elapsed} د | متبقي {remaining} د\n"
                   f"• <b>حماية الدقائق:</b> خمول {idle_for} د (إيقاف تلقائي عند {st['idle_min']} د)\n"
                   f"• <b>الموارد:</b> RAM {mem_total - mem_avail}/{mem_total}MB | CPU Load {load1:.2f}\n"
@@ -285,19 +329,22 @@ jobs:
                           {"text": "🛡️ رابط Trojan", "callback_data": "menu_trojan"}
                       ],
                       [
-                          {"text": "📸 كود QR للنسخ", "callback_data": "gen_qr"},
+                          {"text": "📈 استهلاك البيانات", "callback_data": "data_usage"},
                           {"text": "📊 مراقبة حية", "callback_data": "status"}
+                      ],
+                      [
+                          {"text": "📸 كود QR للنسخ", "callback_data": "gen_qr"},
+                          {"text": "🧪 فحص IPs أودي", "callback_data": "test_ips"}
                       ],
                       [
                           {"text": "⚙️ إدارة البروتوكولات", "callback_data": "sub_proto"},
                           {"text": "⏱️ توفير الدقائق والمؤقت", "callback_data": "sub_timer"}
                       ],
                       [
-                          {"text": "🧪 فحص IPs أودي", "callback_data": "test_ips"},
-                          {"text": "⚡ سرعة السيرفر", "callback_data": "speedtest"}
+                          {"text": "⚡ سرعة السيرفر", "callback_data": "speedtest"},
+                          {"text": "🔁 تجديد الجلسة", "callback_data": "renew_session"}
                       ],
                       [
-                          {"text": "🔁 تجديد الجلسة (سيرفر جديد)", "callback_data": "renew_session"},
                           {"text": "🛑 إيقاف فوري", "callback_data": "shutdown"}
                       ]
                   ]
@@ -482,6 +529,8 @@ jobs:
                           send_or_edit(ADMIN_ID, build_vless_links(), msg_id, kb_main())
                       elif action == "menu_trojan":
                           send_or_edit(ADMIN_ID, build_trojan_link(), msg_id, kb_main())
+                      elif action == "data_usage":
+                          send_or_edit(ADMIN_ID, get_usage_text(), msg_id, kb_main())
                       elif action == "status":
                           send_or_edit(ADMIN_ID, get_status_text(), msg_id, kb_main())
                       elif action == "sub_proto":
