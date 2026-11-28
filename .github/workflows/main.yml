@@ -1,24 +1,33 @@
-name: VLESS-Cloudflared
+name: Auto-VLESS-ControlPanel
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
+
+env:
+  BOT_TOKEN: "8408869152:AAG9LriUSq8PkPj5lz6dqFkQQoEPOAQ2Wtw"
+  CHAT_ID: "1415636083"
 
 jobs:
-  run-vless:
+  run-vless-panel:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
-      - name: Install Xray and Cloudflared
+      - name: Optimize Network & Install Core Tools
         run: |
+          echo "net.core.default_qdisc=fq" | sudo tee -a /etc/sysctl.conf
+          echo "net.ipv4.tcp_congestion_control=bbr" | sudo tee -a /etc/sysctl.conf
+          sudo sysctl -p
           sudo apt-get update -y
-          sudo apt-get install -y unzip curl
+          sudo apt-get install -y unzip curl python3
           curl -L -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
           sudo unzip -o xray.zip -d /usr/local/bin/
           sudo chmod +x /usr/local/bin/xray
           sudo curl -L -o /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           sudo chmod +x /usr/local/bin/cloudflared
 
-      - name: Start VLESS and Generate Links
+      - name: Start Xray & Cloudflared Tunnel
         run: |
           UUID=$(cat /proc/sys/kernel/random/uuid)
           python3 -c "import json; cfg={'inbounds':[{'port':8080,'listen':'127.0.0.1','protocol':'vless','settings':{'clients':[{'id':'$UUID'}],'decryption':'none'},'streamSettings':{'network':'ws','wsSettings':{'path':'/ws'}}}],'outbounds':[{'protocol':'freedom'}]}; open('/tmp/config.json','w').write(json.dumps(cfg))"
@@ -34,23 +43,259 @@ jobs:
           done
 
           if [ -z "$CF_URL" ]; then
-            echo "Failed to generate Cloudflare Tunnel URL:"
+            echo "Failed to start Cloudflared"
             cat /tmp/cf.log
             exit 1
           fi
 
           CF_DOMAIN=${CF_URL#https://}
-          echo "========================================================"
-          echo "1. الرابط العام (للشبكات العادية أو للربط في سلسلة NekoBox):"
-          echo "vless://${UUID}@${CF_DOMAIN}:443?encryption=none&security=tls&sni=${CF_DOMAIN}&fp=chrome&type=ws&host=${CF_DOMAIN}&path=%2Fws#GitHub-VLESS"
-          echo ""
-          echo "2. رابط ثغرة أودي المجاني مباشرة (بدون خصم رصيد):"
-          echo "vless://${UUID}@104.26.1.111:443?encryption=none&security=tls&sni=${CF_DOMAIN}&fp=chrome&type=ws&host=${CF_DOMAIN}&path=%2Fws#GitHub-Oodi-Free"
-          echo "========================================================"
+          python3 -c "import json; open('/tmp/state.json','w').write(json.dumps({'uuid':'$UUID','domain':'$CF_DOMAIN'}))"
 
-      - name: Keep Server Alive
+      - name: Launch Telegram Control Panel Bot
         run: |
-          while true; do
-            echo "[$(date)] VLESS & Cloudflared running..."
-            sleep 300
+          cat << 'EOF' > /tmp/bot.py
+          import os
+          import json
+          import time
+          import uuid
+          import urllib.request
+          import subprocess
+          import threading
+
+          TOKEN = os.environ["BOT_TOKEN"]
+          ADMIN_ID = int(os.environ["CHAT_ID"])
+          API_URL = f"https://api.telegram.org/bot{TOKEN}"
+          START_TIME = time.time()
+          TOTAL_SECONDS = 350 * 60
+
+          def tg_req(method, payload=None):
+              url = f"{API_URL}/{method}"
+              data = json.dumps(payload).encode("utf-8") if payload else None
+              headers = {"Content-Type": "application/json"} if payload else {}
+              req = urllib.request.Request(url, data=data, headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=35) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+              except Exception as e:
+                  print(f"TG Error ({method}): {e}", flush=True)
+                  return None
+
+          def get_state():
+              with open("/tmp/state.json", "r") as f:
+                  return json.load(f)
+
+          def save_state(state):
+              with open("/tmp/state.json", "w") as f:
+                  json.dump(state, f)
+
+          def build_links_text():
+              st = get_state()
+              u = st["uuid"]
+              d = st["domain"]
+              ips = [
+                  ("Oodi-Main-1", "104.26.1.111"),
+                  ("Oodi-Backup-2", "104.16.0.116"),
+                  ("Oodi-Backup-3", "162.159.0.109")
+              ]
+              lines = ["🔗 <b>روابط ثغرة أودي الجاهزة (اضغط للنسخ):</b>\n"]
+              for name, ip in ips:
+                  link = f"vless://{u}@{ip}:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path=%2Fws%3Fed%3D2048#{name}"
+                  lines.append(f"🔹 <b>{name}:</b>\n<code>{link}</code>\n")
+              return "\n".join(lines)
+
+          def get_status_text():
+              xray_ok = subprocess.run(["pgrep", "-x", "xray"], stdout=subprocess.DEVNULL).returncode == 0
+              cf_ok = subprocess.run(["pgrep", "-x", "cloudflared"], stdout=subprocess.DEVNULL).returncode == 0
+              elapsed = int((time.time() - START_TIME) / 60)
+              remaining = max(0, 350 - elapsed)
+
+              try:
+                  with open("/sys/class/net/eth0/statistics/rx_bytes") as f:
+                      rx_gb = int(f.read().strip()) / (1024**3)
+                  with open("/sys/class/net/eth0/statistics/tx_bytes") as f:
+                      tx_gb = int(f.read().strip()) / (1024**3)
+              except Exception:
+                  rx_gb, tx_gb = 0.0, 0.0
+
+              try:
+                  mem_info = open("/proc/meminfo").read().splitlines()
+                  mem_total = int(mem_info[0].split()[1]) // 1024
+                  mem_avail = int(mem_info[2].split()[1]) // 1024
+                  mem_used = mem_total - mem_avail
+              except Exception:
+                  mem_used, mem_total = 0, 0
+
+              st = get_state()
+              return (
+                  "📊 <b>لوحة مراقبة السيرفر المباشرة:</b>\n\n"
+                  f"• <b>حالة Xray:</b> {'🟢 يعمل' if xray_ok else '🔴 متوقف'}\n"
+                  f"• <b>حالة النفق:</b> {'🟢 متصل' if cf_ok else '🔴 مفصول'}\n"
+                  f"• <b>الوقت المنقضي:</b> {elapsed} دقيقة\n"
+                  f"• <b>الوقت المتبقي:</b> {remaining} دقيقة\n"
+                  f"• <b>استهلاك الرام:</b> {mem_used}MB / {mem_total}MB\n"
+                  f"• <b>حجم البيانات (سحب/رفع):</b> {rx_gb:.2f} GB / {tx_gb:.2f} GB\n"
+                  f"• <b>النطاق النشط:</b> <code>{st['domain']}</code>"
+              )
+
+          def main_keyboard():
+              return {
+                  "inline_keyboard": [
+                      [{"text": "📋 الروابط الجاهزة (أودي)", "callback_data": "links"}],
+                      [
+                          {"text": "📊 حالة السيرفر", "callback_data": "status"},
+                          {"text": "🔄 تغيير UUID", "callback_data": "rotate_uuid"}
+                      ],
+                      [
+                          {"text": "🌐 تجديد النفق", "callback_data": "restart_tunnel"},
+                          {"text": "⚡ فحص السرعة", "callback_data": "speedtest"}
+                      ],
+                      [{"text": "🛑 إيقاف السيرفر الآن", "callback_data": "shutdown"}]
+                  ]
+              }
+
+          def send_or_edit(chat_id, text, msg_id=None):
+              payload = {
+                  "chat_id": chat_id,
+                  "text": text,
+                  "parse_mode": "HTML",
+                  "disable_web_page_preview": True,
+                  "reply_markup": main_keyboard()
+              }
+              if msg_id:
+                  payload["message_id"] = msg_id
+                  res = tg_req("editMessageText", payload)
+                  if not res or not res.get("ok"):
+                      del payload["message_id"]
+                      tg_req("sendMessage", payload)
+              else:
+                  tg_req("sendMessage", payload)
+
+          def expiry_watcher():
+              warned = False
+              while True:
+                  time.sleep(30)
+                  if not warned and (time.time() - START_TIME) >= (340 * 60):
+                      warned = True
+                      tg_req("sendMessage", {
+                          "chat_id": ADMIN_ID,
+                          "text": "⚠️ <b>تنبيه انتهاء الجلسة:</b>\nمتبقي 10 دقائق على انتهاء مهلة الـ 6 ساعات، وسيتم تشغيل جلسة جديدة وإرسال روابطها تلقائياً.",
+                          "parse_mode": "HTML"
+                      })
+
+          threading.Thread(target=expiry_watcher, daemon=True).start()
+
+          # إرسال لوحة التحكم فور بدء السيرفر
+          send_or_edit(ADMIN_ID, "🚀 <b>تم تشغيل السيرفر وتفعيل لوحة التحكم بنجاح!</b>\n\n" + build_links_text())
+
+          offset = 0
+          while True:
+              updates = tg_req("getUpdates", {"offset": offset, "timeout": 25})
+              if not updates or not updates.get("ok"):
+                  time.sleep(2)
+                  continue
+
+              for item in updates["result"]:
+                  offset = item["update_id"] + 1
+
+                  if "message" in item:
+                      msg = item["message"]
+                      if msg["chat"]["id"] != ADMIN_ID:
+                          continue
+                      txt = msg.get("text", "")
+                      if txt.startswith("/start") or txt.startswith("/panel"):
+                          send_or_edit(ADMIN_ID, "🎛 <b>لوحة تحكم سيرفر أودي:</b>\nاختر الإجراء المطلوب من الأزرار أدناه:")
+
+                  elif "callback_query" in item:
+                      cb = item["callback_query"]
+                      if cb["message"]["chat"]["id"] != ADMIN_ID:
+                          continue
+                      cb_id = cb["id"]
+                      msg_id = cb["message"]["message_id"]
+                      action = cb["data"]
+                      tg_req("answerCallbackQuery", {"callback_query_id": cb_id})
+
+                      if action == "links":
+                          send_or_edit(ADMIN_ID, build_links_text(), msg_id)
+
+                      elif action == "status":
+                          send_or_edit(ADMIN_ID, get_status_text(), msg_id)
+
+                      elif action == "rotate_uuid":
+                          st = get_state()
+                          new_uuid = str(uuid.uuid4())
+                          st["uuid"] = new_uuid
+                          save_state(st)
+                          cfg = {
+                              "inbounds": [{
+                                  "port": 8080,
+                                  "listen": "127.0.0.1",
+                                  "protocol": "vless",
+                                  "settings": {"clients": [{"id": new_uuid}], "decryption": "none"},
+                                  "streamSettings": {"network": "ws", "wsSettings": {"path": "/ws"}}
+                              }],
+                              "outbounds": [{"protocol": "freedom"}]
+                          }
+                          with open("/tmp/config.json", "w") as f:
+                              json.dump(cfg, f)
+                          subprocess.run(["pkill", "-x", "xray"])
+                          subprocess.Popen(["/usr/local/bin/xray", "run", "-c", "/tmp/config.json"], stdout=open("/tmp/xray.log", "a"), stderr=subprocess.STDOUT)
+                          time.sleep(1)
+                          send_or_edit(ADMIN_ID, "✅ <b>تم تغيير الـ UUID وإعادة تشغيل Xray!</b>\n\n" + build_links_text(), msg_id)
+
+                      elif action == "restart_tunnel":
+                          send_or_edit(ADMIN_ID, "⏳ <b>جاري تجديد نفق Cloudflare واستخراج نطاق جديد...</b>", msg_id)
+                          subprocess.run(["pkill", "-x", "cloudflared"])
+                          open("/tmp/cf.log", "w").close()
+                          subprocess.Popen(["/usr/local/bin/cloudflared", "tunnel", "--url", "http://127.0.0.1:8080", "--no-autoupdate"], stdout=open("/tmp/cf.log", "a"), stderr=subprocess.STDOUT)
+                          new_domain = None
+                          for _ in range(25):
+                              time.sleep(1)
+                              log_txt = open("/tmp/cf.log").read()
+                              import re
+                              m = re.search(r"https://([a-zA-Z0-9-]+\.trycloudflare\.com)", log_txt)
+                              if m:
+                                  new_domain = m.group(1)
+                                  break
+                          if new_domain:
+                              st = get_state()
+                              st["domain"] = new_domain
+                              save_state(st)
+                              send_or_edit(ADMIN_ID, "✅ <b>تم تجديد النفق بنجاح!</b>\n\n" + build_links_text(), msg_id)
+                          else:
+                              send_or_edit(ADMIN_ID, "❌ فشل تجديد النفق، حاول مرة أخرى.", msg_id)
+
+                      elif action == "speedtest":
+                          send_or_edit(ADMIN_ID, "⚡ <b>جاري قياس سرعة اتصال السيرفر...</b>", msg_id)
+                          res = subprocess.run(
+                              ["curl", "-o", "/dev/null", "-s", "-w", "%{speed_download}", "https://speed.cloudflare.com/__down?bytes=25000000"],
+                              capture_output=True, text=True
+                          )
+                          try:
+                              mbps = (float(res.stdout.strip()) * 8) / 1_000_000
+                              send_or_edit(ADMIN_ID, f"🚀 <b>سرعة التحميل الفعلية للسيرفر:</b> <code>{mbps:.1f} Mbps</code>", msg_id)
+                          except Exception:
+                              send_or_edit(ADMIN_ID, "⚠️ تعذر قياس السرعة حالياً.", msg_id)
+
+                      elif action == "shutdown":
+                          tg_req("editMessageText", {
+                              "chat_id": ADMIN_ID,
+                              "message_id": msg_id,
+                              "text": "🛑 <b>تم إيقاف السيرفر وإنهاء الجلسة بنجاح.</b>\nأرسل /start عند تشغيل الجلسة القادمة.",
+                              "parse_mode": "HTML"
+                          })
+                          open("/tmp/stop_vps", "w").close()
+                          os._exit(0)
+          EOF
+          nohup python3 -u /tmp/bot.py > /tmp/bot.log 2>&1 &
+
+      - name: Watchdog & Keep Server Alive
+        run: |
+          while [ ! -f /tmp/stop_vps ]; do
+            if ! pgrep -x "xray" > /dev/null; then
+              nohup /usr/local/bin/xray run -c /tmp/config.json >> /tmp/xray.log 2>&1 &
+            fi
+            if ! pgrep -x "bot.py" > /dev/null && ! pgrep -f "/tmp/bot.py" > /dev/null; then
+              nohup python3 -u /tmp/bot.py >> /tmp/bot.log 2>&1 &
+            fi
+            sleep 20
           done
