@@ -38,7 +38,7 @@ jobs:
         run: |
           unset RUNNER_TRACKING_ID
           UUID=$(cat /proc/sys/kernel/random/uuid)
-          python3 -c "import json; open('/tmp/state.json','w').write(json.dumps({'uuid':'$UUID','domain':'','ws_path':'/ws','idle_min':30,'max_min':350}))"
+          python3 -c "import json; open('/tmp/state.json','w').write(json.dumps({'uuid':'$UUID','domain':'','ws_path':'/ws','idle_min':30,'max_min':350,'domain_ips':[]}))"
 
           cat << 'EOF' > /tmp/apply_cfg.py
           import json, subprocess
@@ -252,6 +252,19 @@ jobs:
                   lines.append(f"🔹 <b>{label} (<code>{ip}</code>):</b>\n<code>{link}</code>\n")
               return "\n".join(lines)
 
+          def build_domain_vless_links():
+              st = get_state()
+              u, d = st["uuid"], st["domain"]
+              ws_enc = urllib.parse.quote(st["ws_path"], safe="")
+              d_ips = st.get("domain_ips", [])
+              if not d_ips:
+                  return "⚠️ لا توجد عناوين مستخرجة حالياً، اضغط على <b>استخراج وفحص IPs الدومينات</b> أولاً."
+              lines = ["🌐 <b>روابط VLESS المستخرجة من الدومينات (مرتبة حسب الأسرع):</b>\n"]
+              for ip, tag, ms in d_ips[:10]:
+                  link = f"vless://{u}@{ip}:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#Dom-{tag}-{ip.split('.')[-1]}"
+                  lines.append(f"🔹 <b>{tag}</b> | <code>{ip}</code> ({ms} ms):\n<code>{link}</code>\n")
+              return "\n".join(lines)
+
           def get_status_text():
               st = get_state()
               xray_ok = subprocess.run(["pgrep", "-x", "xray"], stdout=subprocess.DEVNULL).returncode == 0
@@ -299,7 +312,7 @@ jobs:
                       ],
                       [
                           {"text": "🧪 فحص IPs أودي", "callback_data": "test_ips"},
-                          {"text": "🌐 فحص الدومينات (SNI)", "callback_data": "test_domains"}
+                          {"text": "🌐 استخراج وفحص IPs الدومينات", "callback_data": "test_domains"}
                       ],
                       [
                           {"text": "📊 مراقبة حية", "callback_data": "status"},
@@ -433,7 +446,7 @@ jobs:
 
           send_or_edit(
               ADMIN_ID,
-              "✅ <b>تم تشغيل السيرفر وتحديث قائمة IPs والدومينات!</b>\n\n" + build_vless_links()
+              "✅ <b>تم تشغيل السيرفر وتحديث أداة استخراج وفحص IPs الدومينات!</b>\n\n" + build_vless_links()
           )
 
           offset = 0
@@ -469,6 +482,8 @@ jobs:
                           send_or_edit(ADMIN_ID, "🎛 <b>لوحة التحكم السريعة:</b>", msg_id, kb_main())
                       elif action == "menu_vless":
                           send_or_edit(ADMIN_ID, build_vless_links(), msg_id, kb_main())
+                      elif action == "domain_links":
+                          send_or_edit(ADMIN_ID, build_domain_vless_links(), msg_id, kb_main())
                       elif action == "data_usage":
                           send_or_edit(ADMIN_ID, get_usage_text(), msg_id, kb_main())
                       elif action == "status":
@@ -562,27 +577,65 @@ jobs:
                           send_or_edit(ADMIN_ID, "\n".join(results), msg_id, kb_main())
 
                       elif action == "test_domains":
-                          send_or_edit(ADMIN_ID, "🌐 <b>جاري فحص الدومينات الثمانية ونوع الـ CDN الخاص بها...</b>", msg_id, kb_main())
+                          send_or_edit(ADMIN_ID, "🌐 <b>جاري استخراج عناوين IP من الدومينات الثمانية وفحص اتصالها بالنفق...</b>", msg_id, kb_main())
+                          d = get_state()["domain"]
                           ctx = ssl.create_default_context()
                           ctx.check_hostname = False
                           ctx.verify_mode = ssl.CERT_NONE
-                          results = ["🌐 <b>نتيجة فحص الدومينات (SNI / Host):</b>\n"]
+                          results = ["🌐 <b>نتيجة استخراج وفحص IPs الدومينات مع النفق:</b>\n"]
+                          working_found = {}
+
                           for label, dom in OODI_DOMAINS:
-                              t0 = time.time()
                               try:
-                                  with socket.create_connection((dom, 443), timeout=4) as sock:
-                                      with ctx.wrap_socket(sock, server_hostname=dom) as ssock:
-                                          ssock.settimeout(3)
-                                          ssock.sendall(f"HEAD / HTTP/1.1\r\nHost: {dom}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n".encode())
-                                          resp = ssock.recv(1024).decode("latin1", errors="ignore").lower()
-                                          ms = int((time.time() - t0) * 1000)
-                                          is_cf = ("cf-ray" in resp) or ("cloudflare" in resp)
-                                          cdn_note = "Cloudflare ✅" if is_cf else "CDN خارجي"
-                                          results.append(f"🟢 <b>{label}</b> (<code>{dom}</code>)\n   └ ⏱ <b>{ms} ms</b> | {cdn_note}")
+                                  infos = socket.getaddrinfo(dom, 443, socket.AF_INET, socket.SOCK_STREAM)
+                                  ips = list(dict.fromkeys(info[4][0] for info in infos))[:3]
                               except Exception:
-                                  results.append(f"🔴 <b>{label}</b> (<code>{dom}</code>) — <b>فشل الاتصال</b>")
-                          results.append("\n💡 <i>الدومينات المعلمة بـ Cloudflare ✅ تصلح كـ SNI في رابط Cloudflare Worker الخاص بك.</i>")
-                          send_or_edit(ADMIN_ID, "\n".join(results), msg_id, kb_main())
+                                  ips = []
+
+                              if not ips:
+                                  results.append(f"🔴 <b>{label}</b> (<code>{dom}</code>)\n   └ تعذر استخراج IP")
+                                  continue
+
+                              results.append(f"📌 <b>{label}</b> (<code>{dom}</code>):")
+                              parts = dom.split(".")
+                              short_tag = parts[1] if parts[0] == "www" and len(parts) > 1 else parts[0]
+
+                              for ip in ips:
+                                  t0 = time.time()
+                                  try:
+                                      with socket.create_connection((ip, 443), timeout=3.5) as sock:
+                                          with ctx.wrap_socket(sock, server_hostname=d) as ssock:
+                                              ssock.settimeout(3)
+                                              ssock.sendall(f"GET / HTTP/1.1\r\nHost: {d}\r\nConnection: close\r\n\r\n".encode())
+                                              resp = ssock.recv(64)
+                                              ms = int((time.time() - t0) * 1000)
+                                              if resp.startswith(b"HTTP/"):
+                                                  results.append(f"   ├ 🟢 <code>{ip}</code> — <b>{ms} ms</b> (يعمل مع النفق ✅)")
+                                                  if ip not in working_found or ms < working_found[ip][0]:
+                                                      working_found[ip] = (ms, short_tag)
+                                              else:
+                                                  results.append(f"   ├ 🔴 <code>{ip}</code> — لا يدعم النفق")
+                                  except Exception:
+                                      results.append(f"   ├ 🔴 <code>{ip}</code> — مرفوض / Timeout")
+
+                          working_list = sorted([(ms, ip, tag) for ip, (ms, tag) in working_found.items()])
+                          st = get_state()
+                          st["domain_ips"] = [[ip, tag, ms] for ms, ip, tag in working_list]
+                          save_state(st)
+
+                          if working_list:
+                              results.append(f"\n✅ <b>تم العثور على {len(working_list)} عنوان IP صالح للعمل مع النفق.</b>")
+                              kb_res = {
+                                  "inline_keyboard": [
+                                      [{"text": f"🔗 استخراج روابط IPs الشغالة ({len(working_list)})", "callback_data": "domain_links"}],
+                                      [{"text": "🔙 القائمة الرئيسية", "callback_data": "home"}]
+                                  ]
+                              }
+                          else:
+                              results.append("\n⚠️ لم ينجح أي IP مستخرج في الاتصال بالنفق.")
+                              kb_res = kb_main()
+
+                          send_or_edit(ADMIN_ID, "\n".join(results), msg_id, kb_res)
 
                       elif action == "speedtest":
                           send_or_edit(ADMIN_ID, "⚡ <b>جاري قياس سرعة السيرفر...</b>", msg_id, kb_main())
