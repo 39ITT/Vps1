@@ -1,15 +1,11 @@
-name: Oodi-VLESS-Stable
+name: Oodi-VLESS-Clean
 
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-  actions: write
-
 env:
-  BOT_TOKEN: "8408869152:AAG9LriUSq8PkPj5lz6dqFkQQoEPOAQ2Wtw"
-  CHAT_ID: "1415636083"
+  BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+  CHAT_ID: ${{ secrets.CHAT_ID }}
 
 jobs:
   run-vless-stable:
@@ -30,15 +26,10 @@ jobs:
           sudo chmod +x /usr/local/bin/cloudflared
 
       - name: Run VLESS, Tunnel & Control Panel
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          GH_REF: ${{ github.ref_name }}
-          GH_WF_REF: ${{ github.workflow_ref }}
         run: |
           unset RUNNER_TRACKING_ID
           UUID=$(cat /proc/sys/kernel/random/uuid)
-          python3 -c "import json; open('/tmp/state.json','w').write(json.dumps({'uuid':'$UUID','domain':'','ws_path':'/ws','idle_min':30,'max_min':350,'auto_renew':True,'domain_ips':[]}))"
+          python3 -c "import json; open('/tmp/state.json','w').write(json.dumps({'uuid':'$UUID','domain':'','ws_path':'/ws','idle_min':30,'max_min':350,'domain_ips':[]}))"
 
           cat << 'EOF' > /tmp/apply_cfg.py
           import json, subprocess
@@ -121,17 +112,10 @@ jobs:
 
           TOKEN = os.environ["BOT_TOKEN"].strip()
           ADMIN_ID = int(os.environ["CHAT_ID"].strip())
-          GH_TOKEN = os.environ.get("GH_TOKEN", "")
-          GH_REPO = os.environ.get("GH_REPO", "")
-          GH_REF = os.environ.get("GH_REF", "main")
-          GH_WF_REF = os.environ.get("GH_WF_REF", "")
-          WF_FILE = os.path.basename(GH_WF_REF.split("@")[0]) if "@" in GH_WF_REF else "vps.yml"
-
           API_URL = f"https://api.telegram.org/bot{TOKEN}"
           START_TIME = time.time()
           LAST_ACTIVE = time.time()
           WARNED_EXPIRY = False
-          LOCK_FILE = "/tmp/renew_lock"
           STOP_FILE = "/tmp/stop_vps"
 
           OODI_IPS = [
@@ -151,9 +135,6 @@ jobs:
               ("تويتر", "twitter.com"),
               ("منصة X", "x.com")
           ]
-
-          def is_locked():
-              return os.path.exists(LOCK_FILE) or os.path.exists(STOP_FILE)
 
           def stop_session_now():
               open(STOP_FILE, "w").close()
@@ -284,7 +265,6 @@ jobs:
               elapsed = int((time.time() - START_TIME) / 60)
               remaining = max(0, st["max_min"] - elapsed)
               idle_for = int((time.time() - LAST_ACTIVE) / 60)
-              renew_state = "مفعّل 🟢" if st.get("auto_renew", True) else "معطّل 🔴"
 
               rx1, tx1 = get_net_bytes()
               time.sleep(1)
@@ -306,12 +286,11 @@ jobs:
               return (
                   "📊 <b>لوحة المراقبة الحية للسيرفر:</b>\n\n"
                   f"• <b>الخدمات:</b> Xray {'🟢' if xray_ok else '🔴'} | Tunnel (HTTP/2) {'🟢' if cf_ok else '🔴'}\n"
-                  f"• <b>التجديد التلقائي:</b> {renew_state}\n"
                   f"• <b>الاتصالات النشطة:</b> {conns}\n"
                   f"• <b>السرعة اللحظية:</b> ⬇️ {dl_kbps:.1f} KB/s | ⬆️ {ul_kbps:.1f} KB/s\n"
                   f"• <b>إجمالي الاستهلاك:</b> <code>{format_size(total_used)}</code>\n"
                   f"• <b>الوقت:</b> مضى {elapsed} د | متبقي {remaining} د\n"
-                  f"• <b>حماية الدقائق:</b> خمول {idle_for} د (إيقاف تلقائي عند {st['idle_min']} د)\n"
+                  f"• <b>مؤقت الخمول:</b> {idle_for} د (إيقاف تلقائي عند {st['idle_min']} د)\n"
                   f"• <b>الموارد:</b> RAM {mem_total - mem_avail}/{mem_total}MB | CPU {load1:.2f}\n"
                   f"• <b>النطاق:</b> <code>{st['domain']}</code>"
               )
@@ -333,13 +312,10 @@ jobs:
                       ],
                       [
                           {"text": "⚙️ إدارة البروتوكول", "callback_data": "sub_proto"},
-                          {"text": "⏱️ توفير الدقائق", "callback_data": "sub_timer"}
+                          {"text": "⏱️ مؤقت الجلسة", "callback_data": "sub_timer"}
                       ],
                       [
                           {"text": "⚡ سرعة السيرفر", "callback_data": "speedtest"},
-                          {"text": "🔁 تجديد الجلسة", "callback_data": "renew_session"}
-                      ],
-                      [
                           {"text": "🛑 إيقاف فوري", "callback_data": "shutdown"}
                       ]
                   ]
@@ -357,10 +333,8 @@ jobs:
 
           def kb_timer():
               st = get_state()
-              renew_btn = "🔁 التجديد التلقائي عند الانتهاء: مفعّل ✅" if st.get("auto_renew", True) else "🔁 التجديد التلقائي عند الانتهاء: معطّل ❌"
               return {
                   "inline_keyboard": [
-                      [{"text": renew_btn, "callback_data": "toggle_autorenew"}],
                       [{"text": f"💤 إيقاف الخمول الحالي: {st['idle_min']} دقيقة", "callback_data": "noop"}],
                       [
                           {"text": "15 د", "callback_data": "idle_15"},
@@ -398,29 +372,12 @@ jobs:
               else:
                   tg_req("sendMessage", payload)
 
-          def trigger_github_renewal():
-              if not GH_TOKEN or not GH_REPO:
-                  return False, "بيانات GitHub API غير متوفرة."
-              url = f"https://api.github.com/repos/{GH_REPO}/actions/workflows/{WF_FILE}/dispatches"
-              data = json.dumps({"ref": GH_REF}).encode("utf-8")
-              req = urllib.request.Request(url, data=data, headers={
-                  "Authorization": f"Bearer {GH_TOKEN}",
-                  "Accept": "application/vnd.github+json",
-                  "Content-Type": "application/json",
-                  "User-Agent": "Oodi-VPS-Bot"
-              })
-              try:
-                  with urllib.request.urlopen(req, timeout=15) as resp:
-                      return resp.status in (200, 201, 204), f"HTTP {resp.status}"
-              except Exception as e:
-                  return False, str(e)
-
           def background_supervisor():
               global LAST_ACTIVE, WARNED_EXPIRY
               prev_rx, prev_tx = get_net_bytes()
               while True:
                   time.sleep(30)
-                  if is_locked():
+                  if os.path.exists(STOP_FILE):
                       continue
                   st = get_state()
                   cur_rx, cur_tx = get_net_bytes()
@@ -435,37 +392,13 @@ jobs:
 
                   if not WARNED_EXPIRY and elapsed_min >= (st["max_min"] - 5):
                       WARNED_EXPIRY = True
-                      msg_warn = "⚠️ <b>تنبيه:</b> متبقي 5 دقائق على انتهاء مهلة الجلسة."
-                      if st.get("auto_renew", True):
-                          msg_warn += "\n🔁 <i>سيتم تشغيل جلسة جديدة تلقائياً بعد دقيقتين.</i>"
                       tg_req("sendMessage", {
                           "chat_id": ADMIN_ID,
-                          "text": msg_warn,
+                          "text": "⚠️ <b>تنبيه:</b> متبقي 5 دقائق على انتهاء مهلة الجلسة.",
                           "parse_mode": "HTML"
                       })
 
-                  if st.get("auto_renew", True) and elapsed_min >= (st["max_min"] - 3):
-                      open(LOCK_FILE, "w").close()
-                      ok, info = trigger_github_renewal()
-                      if ok:
-                          tg_req("sendMessage", {
-                              "chat_id": ADMIN_ID,
-                              "text": "🔁 <b>تم تفعيل التجديد التلقائي للجلسة!</b>\nسيصلك رابط السيرفر الجديد خلال 45 ثانية.",
-                              "parse_mode": "HTML"
-                          })
-                          time.sleep(1)
-                          stop_session_now()
-                      else:
-                          if os.path.exists(LOCK_FILE):
-                              os.remove(LOCK_FILE)
-                          tg_req("sendMessage", {
-                              "chat_id": ADMIN_ID,
-                              "text": f"⚠️ تعذر التجديد التلقائي: <code>{info}</code>",
-                              "parse_mode": "HTML"
-                          })
-
                   if elapsed_min >= st["max_min"]:
-                      open(LOCK_FILE, "w").close()
                       tg_req("sendMessage", {
                           "chat_id": ADMIN_ID,
                           "text": "⏰ <b>انتهى وقت الجلسة المحدد، تم إيقاف السيرفر.</b>",
@@ -474,10 +407,9 @@ jobs:
                       stop_session_now()
 
                   if st["idle_min"] > 0 and idle_min >= st["idle_min"]:
-                      open(LOCK_FILE, "w").close()
                       tg_req("sendMessage", {
                           "chat_id": ADMIN_ID,
-                          "text": f"💤 <b>إيقاف تلقائي (حماية الدقائق):</b>\nلم يُسجّل استخدام لمدة {st['idle_min']} دقيقة، تم الإغلاق لتوفير رصيدك.",
+                          "text": f"💤 <b>إيقاف تلقائي عند الخمول:</b>\nلم يُسجّل استخدام لمدة {st['idle_min']} دقيقة.",
                           "parse_mode": "HTML"
                       })
                       stop_session_now()
@@ -486,12 +418,12 @@ jobs:
 
           send_or_edit(
               ADMIN_ID,
-              "✅ <b>تم تشغيل السيرفر مع قفل التجديد النهائي ومنع التكرار!</b>\n\n" + build_vless_links()
+              "✅ <b>تم تشغيل السيرفر بنجاح وبأعلى استقرار!</b>\n\n" + build_vless_links()
           )
 
           offset = 0
           while True:
-              if is_locked():
+              if os.path.exists(STOP_FILE):
                   time.sleep(1)
                   continue
               updates = tg_req("getUpdates", {"offset": offset, "timeout": 25})
@@ -534,14 +466,7 @@ jobs:
                       elif action == "sub_proto":
                           send_or_edit(ADMIN_ID, "⚙️ <b>إدارة البروتوكول والتمويه:</b>", msg_id, kb_proto())
                       elif action == "sub_timer":
-                          send_or_edit(ADMIN_ID, "⏱️ <b>إعدادات توفير الدقائق والتجديد التلقائي:</b>", msg_id, kb_timer())
-
-                      elif action == "toggle_autorenew":
-                          st = get_state()
-                          st["auto_renew"] = not st.get("auto_renew", True)
-                          save_state(st)
-                          state_txt = "مفعّل ✅" if st["auto_renew"] else "معطّل ❌"
-                          send_or_edit(ADMIN_ID, f"🔁 <b>تم تحديث التجديد التلقائي:</b> {state_txt}", msg_id, kb_timer())
+                          send_or_edit(ADMIN_ID, "⏱️ <b>إعدادات مؤقت الجلسة والخمول:</b>", msg_id, kb_timer())
 
                       elif action.startswith("idle_"):
                           val = int(action.split("_")[1])
@@ -699,29 +624,7 @@ jobs:
                           except Exception:
                               send_or_edit(ADMIN_ID, "⚠️ تعذر قياس السرعة.", msg_id, kb_main())
 
-                      elif action == "renew_session":
-                          if is_locked():
-                              continue
-                          open(LOCK_FILE, "w").close()
-                          send_or_edit(ADMIN_ID, "🔁 <b>جاري تشغيل جلسة جديدة...</b>", msg_id, kb_main())
-                          ok, info = trigger_github_renewal()
-                          if ok:
-                              tg_req("sendMessage", {
-                                  "chat_id": ADMIN_ID,
-                                  "text": "✅ <b>تم طلب السيرفر الجديد!</b> سيصلك الرابط خلال 45 ثانية وتُغلق الجلسة الحالية.",
-                                  "parse_mode": "HTML"
-                              })
-                              time.sleep(1)
-                              stop_session_now()
-                          else:
-                              if os.path.exists(LOCK_FILE):
-                                  os.remove(LOCK_FILE)
-                              send_or_edit(ADMIN_ID, f"❌ تعذر التجديد: <code>{info}</code>", msg_id, kb_main())
-
                       elif action == "shutdown":
-                          if is_locked():
-                              continue
-                          open(LOCK_FILE, "w").close()
                           tg_req("editMessageText", {
                               "chat_id": ADMIN_ID,
                               "message_id": msg_id,
@@ -733,7 +636,7 @@ jobs:
 
           nohup python3 -u /tmp/bot.py > /tmp/bot.log 2>&1 &
 
-          while [ ! -f /tmp/stop_vps ] && [ ! -f /tmp/renew_lock ]; do
+          while [ ! -f /tmp/stop_vps ]; do
             if ! pgrep -x "xray" > /dev/null; then
               nohup /usr/local/bin/xray run -c /tmp/config.json >> /tmp/xray.log 2>&1 &
             fi
