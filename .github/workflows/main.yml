@@ -131,7 +131,7 @@ jobs:
           START_TIME = time.time()
           LAST_ACTIVE = time.time()
           WARNED_EXPIRY = False
-          RENEWED_TRIGGERED = False
+          RENEW_IN_PROGRESS = False
 
           OODI_IPS = [
               ("تطبيق بلي", "Oodi-Baly", "104.26.1.111"),
@@ -167,6 +167,12 @@ jobs:
               return rx_total, tx_total
 
           BASE_RX, BASE_TX = get_net_bytes()
+
+          def stop_session_now():
+              open("/tmp/stop_vps", "w").close()
+              for proc in ["xray", "cloudflared"]:
+                  subprocess.run(["pkill", "-x", proc], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              os._exit(0)
 
           def tg_req(method, payload=None):
               url = f"{API_URL}/{method}"
@@ -296,7 +302,7 @@ jobs:
               return (
                   "📊 <b>لوحة المراقبة الحية للسيرفر:</b>\n\n"
                   f"• <b>الخدمات:</b> Xray {'🟢' if xray_ok else '🔴'} | Tunnel (HTTP/2) {'🟢' if cf_ok else '🔴'}\n"
-                  f"• <b>التجديد التلقائي كل 6 ساعات:</b> {renew_state}\n"
+                  f"• <b>التجديد التلقائي:</b> {renew_state}\n"
                   f"• <b>الاتصالات النشطة:</b> {conns}\n"
                   f"• <b>السرعة اللحظية:</b> ⬇️ {dl_kbps:.1f} KB/s | ⬆️ {ul_kbps:.1f} KB/s\n"
                   f"• <b>إجمالي الاستهلاك:</b> <code>{format_size(total_used)}</code>\n"
@@ -400,16 +406,18 @@ jobs:
                   "User-Agent": "Oodi-VPS-Bot"
               })
               try:
-                  with urllib.request.urlopen(req, timeout=20) as resp:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
                       return resp.status in (200, 201, 204), f"HTTP {resp.status}"
               except Exception as e:
                   return False, str(e)
 
           def background_supervisor():
-              global LAST_ACTIVE, WARNED_EXPIRY, RENEWED_TRIGGERED
+              global LAST_ACTIVE, WARNED_EXPIRY, RENEW_IN_PROGRESS
               prev_rx, prev_tx = get_net_bytes()
               while True:
                   time.sleep(30)
+                  if RENEW_IN_PROGRESS or os.path.exists("/tmp/stop_vps"):
+                      continue
                   st = get_state()
                   cur_rx, cur_tx = get_net_bytes()
                   delta = (cur_rx - prev_rx) + (cur_tx - prev_tx)
@@ -432,22 +440,22 @@ jobs:
                           "parse_mode": "HTML"
                       })
 
-                  if st.get("auto_renew", True) and not RENEWED_TRIGGERED and elapsed_min >= (st["max_min"] - 3):
-                      RENEWED_TRIGGERED = True
+                  if st.get("auto_renew", True) and elapsed_min >= (st["max_min"] - 3):
+                      RENEW_IN_PROGRESS = True
                       ok, info = trigger_github_renewal()
                       if ok:
                           tg_req("sendMessage", {
                               "chat_id": ADMIN_ID,
-                              "text": "🔁 <b>تم تفعيل التجديد التلقائي للجلسة!</b>\nسيصلك رابط السيرفر الجديد خلال 45 ثانية وتُغلق الجلسة الحالية.",
+                              "text": "🔁 <b>تم تفعيل التجديد التلقائي للجلسة!</b>\nسيصلك رابط السيرفر الجديد خلال 45 ثانية.",
                               "parse_mode": "HTML"
                           })
-                          time.sleep(5)
-                          open("/tmp/stop_vps", "w").close()
-                          os._exit(0)
+                          time.sleep(2)
+                          stop_session_now()
                       else:
+                          RENEW_IN_PROGRESS = False
                           tg_req("sendMessage", {
                               "chat_id": ADMIN_ID,
-                              "text": f"⚠️ تعذر التجديد التلقائي عبر GitHub API: <code>{info}</code>",
+                              "text": f"⚠️ تعذر التجديد التلقائي: <code>{info}</code>",
                               "parse_mode": "HTML"
                           })
 
@@ -457,8 +465,7 @@ jobs:
                           "text": "⏰ <b>انتهى وقت الجلسة المحدد، تم إيقاف السيرفر.</b>",
                           "parse_mode": "HTML"
                       })
-                      open("/tmp/stop_vps", "w").close()
-                      os._exit(0)
+                      stop_session_now()
 
                   if st["idle_min"] > 0 and idle_min >= st["idle_min"]:
                       tg_req("sendMessage", {
@@ -466,18 +473,20 @@ jobs:
                           "text": f"💤 <b>إيقاف تلقائي (حماية الدقائق):</b>\nلم يُسجّل استخدام لمدة {st['idle_min']} دقيقة، تم الإغلاق لتوفير رصيدك.",
                           "parse_mode": "HTML"
                       })
-                      open("/tmp/stop_vps", "w").close()
-                      os._exit(0)
+                      stop_session_now()
 
           threading.Thread(target=background_supervisor, daemon=True).start()
 
           send_or_edit(
               ADMIN_ID,
-              "✅ <b>تم تشغيل السيرفر مع ميزة التجديد التلقائي قبل انتهاء الـ 6 ساعات!</b>\n\n" + build_vless_links()
+              "✅ <b>تم تشغيل السيرفر مع إصلاح زر تجديد الجلسة ومنع تكرار المحاولة!</b>\n\n" + build_vless_links()
           )
 
           offset = 0
           while True:
+              if RENEW_IN_PROGRESS or os.path.exists("/tmp/stop_vps"):
+                  time.sleep(1)
+                  continue
               updates = tg_req("getUpdates", {"offset": offset, "timeout": 25})
               if not updates or not updates.get("ok"):
                   time.sleep(2)
@@ -524,8 +533,8 @@ jobs:
                           st = get_state()
                           st["auto_renew"] = not st.get("auto_renew", True)
                           save_state(st)
-                          state_txt = "مفعّل ✅ (سيبدأ سيرفر جديد تلقائياً قبل إغلاق الجلسة)" if st["auto_renew"] else "معطّل ❌ (سيتوقف السيرفر نهائياً عند انتهاء الوقت)"
-                          send_or_edit(ADMIN_ID, f"🔁 <b>تم تحديث وضع التجديد التلقائي:</b>\n{state_txt}", msg_id, kb_timer())
+                          state_txt = "مفعّل ✅" if st["auto_renew"] else "معطّل ❌"
+                          send_or_edit(ADMIN_ID, f"🔁 <b>تم تحديث التجديد التلقائي:</b> {state_txt}", msg_id, kb_timer())
 
                       elif action.startswith("idle_"):
                           val = int(action.split("_")[1])
@@ -684,28 +693,34 @@ jobs:
                               send_or_edit(ADMIN_ID, "⚠️ تعذر قياس السرعة.", msg_id, kb_main())
 
                       elif action == "renew_session":
+                          if RENEW_IN_PROGRESS:
+                              continue
+                          RENEW_IN_PROGRESS = True
                           send_or_edit(ADMIN_ID, "🔁 <b>جاري تشغيل جلسة جديدة...</b>", msg_id, kb_main())
                           ok, info = trigger_github_renewal()
                           if ok:
                               tg_req("sendMessage", {
                                   "chat_id": ADMIN_ID,
-                                  "text": "✅ <b>تم طلب السيرفر الجديد!</b> سيصلك الرابط خلال 40 ثانية.",
+                                  "text": "✅ <b>تم طلب السيرفر الجديد!</b> سيصلك الرابط خلال 45 ثانية وتُغلق الجلسة الحالية.",
                                   "parse_mode": "HTML"
                               })
-                              open("/tmp/stop_vps", "w").close()
-                              os._exit(0)
+                              time.sleep(2)
+                              stop_session_now()
                           else:
-                              send_or_edit(ADMIN_ID, f"❌ خطأ: <code>{info}</code>", msg_id, kb_main())
+                              RENEW_IN_PROGRESS = False
+                              send_or_edit(ADMIN_ID, f"❌ تعذر التجديد: <code>{info}</code>", msg_id, kb_main())
 
                       elif action == "shutdown":
+                          if RENEW_IN_PROGRESS:
+                              continue
+                          RENEW_IN_PROGRESS = True
                           tg_req("editMessageText", {
                               "chat_id": ADMIN_ID,
                               "message_id": msg_id,
                               "text": "🛑 <b>تم إيقاف السيرفر وإنهاء الجلسة.</b>",
                               "parse_mode": "HTML"
                           })
-                          open("/tmp/stop_vps", "w").close()
-                          os._exit(0)
+                          stop_session_now()
           EOF
 
           nohup python3 -u /tmp/bot.py > /tmp/bot.log 2>&1 &
