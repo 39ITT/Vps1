@@ -126,14 +126,14 @@ jobs:
           ]
 
           OODI_DOMAINS = [
-              ("ويز - Waze", "www.waze.com"),
-              ("بلي - Baly API", "adjust-api.food.baly.iq"),
-              ("سناب شات (حسابات)", "accounts.snapchat.com"),
-              ("سناب شات (رئيسي)", "www.snapchat.com"),
-              ("بوبجي موبايل", "www.pubgmobile.com"),
-              ("تيليجرام ويب", "web.telegram.org"),
+              ("ويز", "www.waze.com"),
+              ("بلي", "adjust-api.food.baly.iq"),
+              ("سناب-حساب", "accounts.snapchat.com"),
+              ("سناب", "www.snapchat.com"),
+              ("بوبجي", "www.pubgmobile.com"),
+              ("تيليجرام", "web.telegram.org"),
               ("تويتر", "twitter.com"),
-              ("منصة X", "x.com")
+              ("اكس", "x.com")
           ]
 
           def stop_session_now():
@@ -201,6 +201,42 @@ jobs:
               with open("/tmp/state.json", "w") as f:
                   json.dump(state, f)
 
+          def test_ip_speed_and_ping(ip, domain):
+              """فحص البينغ الفعلي + سرعة التحميل (2MB) عبر الـ IP والنفق"""
+              t0 = time.time()
+              try:
+                  ctx = ssl.create_default_context()
+                  ctx.check_hostname = False
+                  ctx.verify_mode = ssl.CERT_NONE
+                  with socket.create_connection((ip, 443), timeout=3.5) as sock:
+                      with ctx.wrap_socket(sock, server_hostname=domain) as ssock:
+                          ssock.settimeout(3)
+                          ssock.sendall(f"GET / HTTP/1.1\r\nHost: {domain}\r\nConnection: close\r\n\r\n".encode())
+                          resp = ssock.recv(64)
+                          if not resp.startswith(b"HTTP/"):
+                              return None, 0.0
+                  ping_ms = int((time.time() - t0) * 1000)
+
+                  res = subprocess.run(
+                      [
+                          "curl", "-s", "-k", "-o", "/dev/null",
+                          "-w", "%{http_code}:%{speed_download}",
+                          "--resolve", f"{domain}:443:{ip}",
+                          "--max-time", "6",
+                          "https://speed.cloudflare.com/__down?bytes=2000000"
+                      ],
+                      capture_output=True, text=True
+                  )
+                  out = res.stdout.strip()
+                  mbps = 0.0
+                  if ":" in out:
+                      code, spd = out.split(":", 1)
+                      if code == "200":
+                          mbps = round((float(spd) * 8) / 1_000_000, 1)
+                  return ping_ms, mbps
+              except Exception:
+                  return None, 0.0
+
           def format_size(b):
               mb = b / (1024 ** 2)
               gb = b / (1024 ** 3)
@@ -234,15 +270,32 @@ jobs:
                   f"• <b>آخر تحديث:</b> <code>{now_str}</code>"
               )
 
-          def build_vless_links():
+          def build_vless_links(run_test=False):
               st = get_state()
               u, d = st["uuid"], st["domain"]
               ws_enc = urllib.parse.quote(st["ws_path"], safe="")
-              lines = ["🔗 <b>روابط VLESS الجاهزة بجميع عناوين IP أودي:</b>\n"]
+              items = []
+
               for label, tag, ip in OODI_IPS:
-                  link = f"vless://{u}@{ip}:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#{tag}"
-                  lines.append(f"🔹 <b>{label} (<code>{ip}</code>):</b>\n<code>{link}</code>\n")
-              return "\n".join(lines)
+                  if run_test:
+                      ms, mbps = test_ip_speed_and_ping(ip, d)
+                      if ms is not None:
+                          final_tag = f"{tag}_{mbps}Mbps_{ms}ms"
+                          sort_key = (-mbps, ms)
+                      else:
+                          final_tag = f"{tag}_Timeout"
+                          sort_key = (1, 99999)
+                  else:
+                      final_tag = tag
+                      sort_key = (0, 0)
+
+                  link = f"vless://{u}@{ip}:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#{final_tag}"
+                  items.append((sort_key, f"<code>{link}</code>\n"))
+
+              if run_test:
+                  items.sort(key=lambda x: x[0])
+
+              return "\n".join([x[1] for x in items])
 
           def build_domain_vless_links():
               st = get_state()
@@ -251,10 +304,11 @@ jobs:
               d_ips = st.get("domain_ips", [])
               if not d_ips:
                   return "⚠️ لا توجد عناوين مستخرجة حالياً، اضغط على <b>استخراج وفحص IPs الدومينات</b> أولاً."
-              lines = ["🌐 <b>روابط VLESS المستخرجة من الدومينات (مرتبة حسب الأسرع):</b>\n"]
-              for ip, tag, ms in d_ips[:10]:
-                  link = f"vless://{u}@{ip}:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#Dom-{tag}-{ip.split('.')[-1]}"
-                  lines.append(f"🔹 <b>{tag}</b> | <code>{ip}</code> ({ms} ms):\n<code>{link}</code>\n")
+              lines = []
+              for ip, tag, ms, mbps in d_ips[:10]:
+                  final_tag = f"Dom-{tag}-{ip.split('.')[-1]}_{mbps}Mbps_{ms}ms"
+                  link = f"vless://{u}@{ip}:443?encryption=none&security=tls&sni={d}&fp=chrome&type=ws&host={d}&path={ws_enc}#{final_tag}"
+                  lines.append(f"<code>{link}</code>\n")
               return "\n".join(lines)
 
           def get_status_text():
@@ -418,7 +472,7 @@ jobs:
 
           send_or_edit(
               ADMIN_ID,
-              "✅ <b>تم تشغيل السيرفر بنجاح وبأعلى استقرار!</b>\n\n" + build_vless_links()
+              build_vless_links(run_test=True)
           )
 
           offset = 0
@@ -456,7 +510,7 @@ jobs:
                       elif action == "home":
                           send_or_edit(ADMIN_ID, "🎛 <b>لوحة التحكم السريعة:</b>", msg_id, kb_main())
                       elif action == "menu_vless":
-                          send_or_edit(ADMIN_ID, build_vless_links(), msg_id, kb_main())
+                          send_or_edit(ADMIN_ID, build_vless_links(run_test=False), msg_id, kb_main())
                       elif action == "domain_links":
                           send_or_edit(ADMIN_ID, build_domain_vless_links(), msg_id, kb_main())
                       elif action == "data_usage":
@@ -495,14 +549,14 @@ jobs:
                           st["uuid"] = str(uuid.uuid4())
                           save_state(st)
                           subprocess.run(["python3", "/tmp/apply_cfg.py"])
-                          send_or_edit(ADMIN_ID, "✅ <b>تم تحديث UUID بنجاح!</b>\n\n" + build_vless_links(), msg_id, kb_main())
+                          send_or_edit(ADMIN_ID, build_vless_links(run_test=False), msg_id, kb_main())
 
                       elif action == "rotate_path":
                           st = get_state()
                           st["ws_path"] = f"/{uuid.uuid4().hex[:8]}"
                           save_state(st)
                           subprocess.run(["python3", "/tmp/apply_cfg.py"])
-                          send_or_edit(ADMIN_ID, f"✅ <b>تم تغيير المسار إلى:</b> <code>{st['ws_path']}</code>\n\n" + build_vless_links(), msg_id, kb_main())
+                          send_or_edit(ADMIN_ID, build_vless_links(run_test=False), msg_id, kb_main())
 
                       elif action == "restart_tunnel":
                           open("/tmp/restarting_cf", "w").close()
@@ -523,41 +577,17 @@ jobs:
                               st = get_state()
                               st["domain"] = new_domain
                               save_state(st)
-                              send_or_edit(ADMIN_ID, "✅ <b>تم تجديد النفق بنجاح!</b>\n\n" + build_vless_links(), msg_id, kb_main())
+                              send_or_edit(ADMIN_ID, build_vless_links(run_test=True), msg_id, kb_main())
                           else:
                               send_or_edit(ADMIN_ID, "❌ فشل تجديد النفق.", msg_id, kb_proto())
 
                       elif action == "test_ips":
-                          send_or_edit(ADMIN_ID, "🧪 <b>جاري فحص الاتصال الفعلي بالنفق عبر عناوين IP أودي الأربعة...</b>", msg_id, kb_main())
-                          d = get_state()["domain"]
-                          ctx = ssl.create_default_context()
-                          ctx.check_hostname = False
-                          ctx.verify_mode = ssl.CERT_NONE
-                          results = ["🧪 <b>نتيجة فحص عناوين IP أودي مع النفق:</b>\n"]
-                          for label, tag, ip in OODI_IPS:
-                              t0 = time.time()
-                              try:
-                                  with socket.create_connection((ip, 443), timeout=4) as sock:
-                                      with ctx.wrap_socket(sock, server_hostname=d) as ssock:
-                                          ssock.settimeout(3)
-                                          ssock.sendall(f"GET / HTTP/1.1\r\nHost: {d}\r\nConnection: close\r\n\r\n".encode())
-                                          resp = ssock.recv(64)
-                                          ms = int((time.time() - t0) * 1000)
-                                          if resp.startswith(b"HTTP/"):
-                                              results.append(f"🟢 <b>{label}</b> (<code>{ip}</code>)\n   └ ⏱ <b>{ms} ms</b> — متصل بالنفق بنجاح")
-                                          else:
-                                              results.append(f"🟡 <b>{label}</b> (<code>{ip}</code>) — {ms} ms")
-                              except Exception:
-                                  results.append(f"🔴 <b>{label}</b> (<code>{ip}</code>) — <b>Timeout</b>")
-                          send_or_edit(ADMIN_ID, "\n".join(results), msg_id, kb_main())
+                          send_or_edit(ADMIN_ID, "⏳ <b>جاري فحص التحميل والبينغ...</b>", msg_id, kb_main())
+                          send_or_edit(ADMIN_ID, build_vless_links(run_test=True), msg_id, kb_main())
 
                       elif action == "test_domains":
-                          send_or_edit(ADMIN_ID, "🌐 <b>جاري استخراج عناوين IP من الدومينات الثمانية وفحص اتصالها بالنفق...</b>", msg_id, kb_main())
+                          send_or_edit(ADMIN_ID, "⏳ <b>جاري فحص التحميل والبينغ للدومينات...</b>", msg_id, kb_main())
                           d = get_state()["domain"]
-                          ctx = ssl.create_default_context()
-                          ctx.check_hostname = False
-                          ctx.verify_mode = ssl.CERT_NONE
-                          results = ["🌐 <b>نتيجة استخراج وفحص IPs الدومينات مع النفق:</b>\n"]
                           working_found = {}
 
                           for label, dom in OODI_DOMAINS:
@@ -567,50 +597,18 @@ jobs:
                               except Exception:
                                   ips = []
 
-                              if not ips:
-                                  results.append(f"🔴 <b>{label}</b> (<code>{dom}</code>)\n   └ تعذر استخراج IP")
-                                  continue
-
-                              results.append(f"📌 <b>{label}</b> (<code>{dom}</code>):")
-                              parts = dom.split(".")
-                              short_tag = parts[1] if parts[0] == "www" and len(parts) > 1 else parts[0]
-
                               for ip in ips:
-                                  t0 = time.time()
-                                  try:
-                                      with socket.create_connection((ip, 443), timeout=3.5) as sock:
-                                          with ctx.wrap_socket(sock, server_hostname=d) as ssock:
-                                              ssock.settimeout(3)
-                                              ssock.sendall(f"GET / HTTP/1.1\r\nHost: {d}\r\nConnection: close\r\n\r\n".encode())
-                                              resp = ssock.recv(64)
-                                              ms = int((time.time() - t0) * 1000)
-                                              if resp.startswith(b"HTTP/"):
-                                                  results.append(f"   ├ 🟢 <code>{ip}</code> — <b>{ms} ms</b> (يعمل مع النفق ✅)")
-                                                  if ip not in working_found or ms < working_found[ip][0]:
-                                                      working_found[ip] = (ms, short_tag)
-                                              else:
-                                                  results.append(f"   ├ 🔴 <code>{ip}</code> — لا يدعم النفق")
-                                  except Exception:
-                                      results.append(f"   ├ 🔴 <code>{ip}</code> — مرفوض / Timeout")
+                                  ms, mbps = test_ip_speed_and_ping(ip, d)
+                                  if ms is not None:
+                                      if ip not in working_found or mbps > working_found[ip][1]:
+                                          working_found[ip] = (ms, mbps, label)
 
-                          working_list = sorted([(ms, ip, tag) for ip, (ms, tag) in working_found.items()])
+                          working_list = sorted([(mbps, ms, ip, tag) for ip, (ms, mbps, tag) in working_found.items()], key=lambda x: (-x[0], x[1]))
                           st = get_state()
-                          st["domain_ips"] = [[ip, tag, ms] for ms, ip, tag in working_list]
+                          st["domain_ips"] = [[ip, tag, ms, mbps] for mbps, ms, ip, tag in working_list]
                           save_state(st)
 
-                          if working_list:
-                              results.append(f"\n✅ <b>تم العثور على {len(working_list)} عنوان IP صالح للعمل مع النفق.</b>")
-                              kb_res = {
-                                  "inline_keyboard": [
-                                      [{"text": f"🔗 استخراج روابط IPs الشغالة ({len(working_list)})", "callback_data": "domain_links"}],
-                                      [{"text": "🔙 القائمة الرئيسية", "callback_data": "home"}]
-                                  ]
-                              }
-                          else:
-                              results.append("\n⚠️ لم ينجح أي IP مستخرج في الاتصال بالنفق.")
-                              kb_res = kb_main()
-
-                          send_or_edit(ADMIN_ID, "\n".join(results), msg_id, kb_res)
+                          send_or_edit(ADMIN_ID, build_domain_vless_links(), msg_id, kb_main())
 
                       elif action == "speedtest":
                           send_or_edit(ADMIN_ID, "⚡ <b>جاري قياس سرعة السيرفر...</b>", msg_id, kb_main())
