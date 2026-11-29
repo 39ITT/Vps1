@@ -38,7 +38,7 @@ jobs:
         run: |
           unset RUNNER_TRACKING_ID
           UUID=$(cat /proc/sys/kernel/random/uuid)
-          python3 -c "import json; open('/tmp/state.json','w').write(json.dumps({'uuid':'$UUID','domain':'','ws_path':'/ws','idle_min':30,'max_min':350,'domain_ips':[]}))"
+          python3 -c "import json; open('/tmp/state.json','w').write(json.dumps({'uuid':'$UUID','domain':'','ws_path':'/ws','idle_min':30,'max_min':350,'auto_renew':True,'domain_ips':[]}))"
 
           cat << 'EOF' > /tmp/apply_cfg.py
           import json, subprocess
@@ -131,6 +131,7 @@ jobs:
           START_TIME = time.time()
           LAST_ACTIVE = time.time()
           WARNED_EXPIRY = False
+          RENEWED_TRIGGERED = False
 
           OODI_IPS = [
               ("تطبيق بلي", "Oodi-Baly", "104.26.1.111"),
@@ -273,6 +274,7 @@ jobs:
               elapsed = int((time.time() - START_TIME) / 60)
               remaining = max(0, st["max_min"] - elapsed)
               idle_for = int((time.time() - LAST_ACTIVE) / 60)
+              renew_state = "مفعّل 🟢" if st.get("auto_renew", True) else "معطّل 🔴"
 
               rx1, tx1 = get_net_bytes()
               time.sleep(1)
@@ -294,6 +296,7 @@ jobs:
               return (
                   "📊 <b>لوحة المراقبة الحية للسيرفر:</b>\n\n"
                   f"• <b>الخدمات:</b> Xray {'🟢' if xray_ok else '🔴'} | Tunnel (HTTP/2) {'🟢' if cf_ok else '🔴'}\n"
+                  f"• <b>التجديد التلقائي كل 6 ساعات:</b> {renew_state}\n"
                   f"• <b>الاتصالات النشطة:</b> {conns}\n"
                   f"• <b>السرعة اللحظية:</b> ⬇️ {dl_kbps:.1f} KB/s | ⬆️ {ul_kbps:.1f} KB/s\n"
                   f"• <b>إجمالي الاستهلاك:</b> <code>{format_size(total_used)}</code>\n"
@@ -344,8 +347,10 @@ jobs:
 
           def kb_timer():
               st = get_state()
+              renew_btn = "🔁 التجديد التلقائي عند الانتهاء: مفعّل ✅" if st.get("auto_renew", True) else "🔁 التجديد التلقائي عند الانتهاء: معطّل ❌"
               return {
                   "inline_keyboard": [
+                      [{"text": renew_btn, "callback_data": "toggle_autorenew"}],
                       [{"text": f"💤 إيقاف الخمول الحالي: {st['idle_min']} دقيقة", "callback_data": "noop"}],
                       [
                           {"text": "15 د", "callback_data": "idle_15"},
@@ -401,7 +406,7 @@ jobs:
                   return False, str(e)
 
           def background_supervisor():
-              global LAST_ACTIVE, WARNED_EXPIRY
+              global LAST_ACTIVE, WARNED_EXPIRY, RENEWED_TRIGGERED
               prev_rx, prev_tx = get_net_bytes()
               while True:
                   time.sleep(30)
@@ -418,16 +423,38 @@ jobs:
 
                   if not WARNED_EXPIRY and elapsed_min >= (st["max_min"] - 5):
                       WARNED_EXPIRY = True
+                      msg_warn = "⚠️ <b>تنبيه:</b> متبقي 5 دقائق على انتهاء مهلة الجلسة."
+                      if st.get("auto_renew", True):
+                          msg_warn += "\n🔁 <i>سيتم تشغيل جلسة جديدة تلقائياً بعد دقيقتين.</i>"
                       tg_req("sendMessage", {
                           "chat_id": ADMIN_ID,
-                          "text": "⚠️ <b>تنبيه:</b> متبقي 5 دقائق على إغلاق السيرفر حسب المؤقت المحدد.",
+                          "text": msg_warn,
                           "parse_mode": "HTML"
                       })
+
+                  if st.get("auto_renew", True) and not RENEWED_TRIGGERED and elapsed_min >= (st["max_min"] - 3):
+                      RENEWED_TRIGGERED = True
+                      ok, info = trigger_github_renewal()
+                      if ok:
+                          tg_req("sendMessage", {
+                              "chat_id": ADMIN_ID,
+                              "text": "🔁 <b>تم تفعيل التجديد التلقائي للجلسة!</b>\nسيصلك رابط السيرفر الجديد خلال 45 ثانية وتُغلق الجلسة الحالية.",
+                              "parse_mode": "HTML"
+                          })
+                          time.sleep(5)
+                          open("/tmp/stop_vps", "w").close()
+                          os._exit(0)
+                      else:
+                          tg_req("sendMessage", {
+                              "chat_id": ADMIN_ID,
+                              "text": f"⚠️ تعذر التجديد التلقائي عبر GitHub API: <code>{info}</code>",
+                              "parse_mode": "HTML"
+                          })
 
                   if elapsed_min >= st["max_min"]:
                       tg_req("sendMessage", {
                           "chat_id": ADMIN_ID,
-                          "text": "⏰ <b>انتهى وقت الجلسة المحدد، تم إيقاف السيرفر لحفظ دقائقك.</b>",
+                          "text": "⏰ <b>انتهى وقت الجلسة المحدد، تم إيقاف السيرفر.</b>",
                           "parse_mode": "HTML"
                       })
                       open("/tmp/stop_vps", "w").close()
@@ -436,7 +463,7 @@ jobs:
                   if st["idle_min"] > 0 and idle_min >= st["idle_min"]:
                       tg_req("sendMessage", {
                           "chat_id": ADMIN_ID,
-                          "text": f"💤 <b>إيقاف تلقائي:</b> لم يُسجّل استخدام لمدة {st['idle_min']} دقيقة، تم الإغلاق لتوفير دقائقك.",
+                          "text": f"💤 <b>إيقاف تلقائي (حماية الدقائق):</b>\nلم يُسجّل استخدام لمدة {st['idle_min']} دقيقة، تم الإغلاق لتوفير رصيدك.",
                           "parse_mode": "HTML"
                       })
                       open("/tmp/stop_vps", "w").close()
@@ -446,7 +473,7 @@ jobs:
 
           send_or_edit(
               ADMIN_ID,
-              "✅ <b>تم تشغيل السيرفر وتحديث أداة استخراج وفحص IPs الدومينات!</b>\n\n" + build_vless_links()
+              "✅ <b>تم تشغيل السيرفر مع ميزة التجديد التلقائي قبل انتهاء الـ 6 ساعات!</b>\n\n" + build_vless_links()
           )
 
           offset = 0
@@ -491,7 +518,14 @@ jobs:
                       elif action == "sub_proto":
                           send_or_edit(ADMIN_ID, "⚙️ <b>إدارة البروتوكول والتمويه:</b>", msg_id, kb_proto())
                       elif action == "sub_timer":
-                          send_or_edit(ADMIN_ID, "⏱️ <b>إعدادات توفير الدقائق:</b>", msg_id, kb_timer())
+                          send_or_edit(ADMIN_ID, "⏱️ <b>إعدادات توفير الدقائق والتجديد التلقائي:</b>", msg_id, kb_timer())
+
+                      elif action == "toggle_autorenew":
+                          st = get_state()
+                          st["auto_renew"] = not st.get("auto_renew", True)
+                          save_state(st)
+                          state_txt = "مفعّل ✅ (سيبدأ سيرفر جديد تلقائياً قبل إغلاق الجلسة)" if st["auto_renew"] else "معطّل ❌ (سيتوقف السيرفر نهائياً عند انتهاء الوقت)"
+                          send_or_edit(ADMIN_ID, f"🔁 <b>تم تحديث وضع التجديد التلقائي:</b>\n{state_txt}", msg_id, kb_timer())
 
                       elif action.startswith("idle_"):
                           val = int(action.split("_")[1])
